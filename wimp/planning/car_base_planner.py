@@ -11,15 +11,14 @@ import numpy as np
 
 from wimp import scene
 from wimp.planning import reeds_shepp
-from wimp.planning.base_planner import (
-    BASE_EDGE_RESOLUTION,
-    RRT_STEP,
-    V_MAX,
-    W_MAX,
-    BasePlan,
-)
+from wimp.planning.base_planner import V_MAX, W_MAX, BasePlan
 from wimp.planning.planning_scene import PlanningScene
 from wimp.planning.rrt_connect import ConfigSpace, rrt_connect, shortcut
+
+# Tuned for Reeds-Shepp arcs: faster planning & half the collision checks
+# while remaining safe with ENV_PADDING = 0.03 m.
+CAR_RRT_STEP = 0.6
+CAR_EDGE_RESOLUTION = 0.06
 
 wrap_angle = reeds_shepp.wrap_angle
 base_distance = reeds_shepp.distance
@@ -27,7 +26,9 @@ base_interpolate = reeds_shepp.interpolate
 
 
 def _polyline_length(path) -> float:
-    return float(sum(np.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(path[:-1], path[1:])))
+    return float(
+        sum(np.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(path[:-1], path[1:]))
+    )
 
 
 class CarBasePlanner:
@@ -47,7 +48,7 @@ class CarBasePlanner:
             interpolate=self.interpolate,
             is_free=self.is_free,
             edge_is_free=self.edge_is_free,
-            edge_resolution=BASE_EDGE_RESOLUTION,
+            edge_resolution=CAR_EDGE_RESOLUTION,
         )
 
     def distance(self, a, b) -> float:
@@ -63,13 +64,16 @@ class CarBasePlanner:
         return self.ps.is_free(self.ps.full_q(q_base=q_base))
 
     def edge_is_free(self, a, b) -> bool:
+        """Compute the Reeds-Shepp path once and batch-check all samples."""
         segs = reeds_shepp.shortest_path(a, b, r=self.turning_radius)
         cur = np.asarray(a, float)
         qs = []
         for kind, length in segs:
-            n = max(1, int(np.ceil(abs(length) / BASE_EDGE_RESOLUTION)))
+            n = max(1, int(np.ceil(abs(length) / CAR_EDGE_RESOLUTION)))
             for i in range(1, n + 1):
-                q_base = reeds_shepp._advance(cur, kind, length * (i / n), self.turning_radius)
+                q_base = reeds_shepp._advance(
+                    cur, kind, length * (i / n), self.turning_radius
+                )
                 qs.append(self.ps.full_q(q_base=q_base))
             cur = reeds_shepp._advance(cur, kind, length, self.turning_radius)
         return self.ps.all_free(qs)
@@ -83,12 +87,25 @@ class CarBasePlanner:
         shortcut_iterations=200,
         rng=None,
     ) -> Optional[BasePlan]:
+        q_start = np.asarray(q_start, float)
+        q_goal = np.asarray(q_goal, float)
+
+        # Fast path: if the direct Reeds-Shepp curve is collision-free, skip RRT.
+        if self.edge_is_free(q_start, q_goal):
+            direct = [q_start, q_goal]
+            curve = reeds_shepp.sample_path(direct, r=self.turning_radius)
+            traj = reeds_shepp.time_parameterize(
+                direct, v_max=V_MAX, w_max=W_MAX, r=self.turning_radius
+            )
+            return BasePlan(raw_path=curve, path=curve, rrt=None, trajectory=traj)
+
         rng = rng if rng is not None else np.random.default_rng(seed)
+        step = max(CAR_RRT_STEP, 0.5 * self.turning_radius)
         res = rrt_connect(
-            np.asarray(q_start, float),
-            np.asarray(q_goal, float),
+            q_start,
+            q_goal,
             self.cspace,
-            step=RRT_STEP,
+            step=step,
             max_iterations=max_iterations,
             rng=rng,
         )
@@ -105,6 +122,12 @@ class CarBasePlanner:
 
     @staticmethod
     def describe(plan: BasePlan) -> str:
+        if plan.rrt is None:
+            return (
+                f"Direct Reeds-Shepp: {len(plan.path)} pts, "
+                f"length {_polyline_length(plan.path):.2f} m | "
+                f"duration {plan.trajectory.end_time():.1f} s"
+            )
         return (
             f"RRT-Connect (Reeds-Shepp): {plan.rrt.iterations} iterations, "
             f"{len(plan.rrt.start_tree.nodes) + len(plan.rrt.goal_tree.nodes)} nodes | "

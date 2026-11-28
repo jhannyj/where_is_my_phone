@@ -28,18 +28,18 @@ DEFAULT_GOAL = (3.2, -2.0, 0.0)
 
 def draw_plan(meshcat, plan, z=0.03):
     """RRT trees (thin), raw path (orange) and shortcut path (green)."""
-    for name, tree, color in [
-        ("start_tree", plan.rrt.start_tree, Rgba(0.2, 0.4, 1.0, 0.5)),
-        ("goal_tree", plan.rrt.goal_tree, Rgba(1.0, 0.3, 0.3, 0.5)),
-    ]:
-        edges = [(tree.nodes[p], tree.nodes[i]) for i, p in enumerate(tree.parents) if p >= 0]
-        if edges:
-            s = np.array([[*a[:2], z] for a, _ in edges]).T
-            e = np.array([[*b[:2], z] for _, b in edges]).T
-            meshcat.SetLineSegments(f"plan/{name}", s, e, 1.0, color)
+    if plan.rrt is not None:
+        for name, tree, color in [
+            ("start_tree", plan.rrt.start_tree, Rgba(0.2, 0.4, 1.0, 0.5)),
+            ("goal_tree", plan.rrt.goal_tree, Rgba(1.0, 0.3, 0.3, 0.5)),
+        ]:
+            edges = [(tree.nodes[p], tree.nodes[i]) for i, p in enumerate(tree.parents) if p >= 0]
+            if edges:
+                s = np.array([[*a[:2], z] for a, _ in edges]).T
+                e = np.array([[*b[:2], z] for _, b in edges]).T
+                meshcat.SetLineSegments(f"plan/{name}", s, e, 1.0, color)
     sim.draw_polyline(meshcat, plan.raw_path, "plan/raw_path", z + 0.01, 3.0, Rgba(1, 0.6, 0, 1))
     sim.draw_polyline(meshcat, plan.path, "plan/path", z + 0.02, 6.0, Rgba(0.1, 0.8, 0.2, 1))
-
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
