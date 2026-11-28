@@ -14,6 +14,7 @@ import time
 
 import numpy as np
 from pydrake.all import RigidTransform, Rgba, Simulator, Sphere
+from scipy.optimize import least_squares
 
 from wimp import scene, sim
 from wimp.audio_search import rank_exploratory_waypoints
@@ -22,7 +23,7 @@ from wimp.grasping.base_placement import APPROACH_TIME, choose_base
 from wimp.grasping.gripper_checker import GripperChecker
 from wimp.grasping.kinematics import diff_ik_line
 from wimp.perception.audio_belief import AudioBelief3D
-from wimp.perception.audio_sensor import AudioEnvironment
+from wimp.perception.audio_sensor import AudioEnvironment, MIC_OFFSETS, SPEED_OF_SOUND
 from wimp.planning.arm_planner import plan_arm_path, time_arm_path
 from wimp.planning.base_planner import BasePlanner
 from wimp.planning.car_base_planner import CarBasePlanner
@@ -32,6 +33,27 @@ PHONE_SIZE = (0.075, 0.15, 0.015)
 LIFT_HEIGHT = 0.15
 DT = 0.01
 
+def refine_tdoa_least_squares(
+    init_xyz: np.ndarray,
+    measurements: list[tuple[RigidTransform, np.ndarray]],
+) -> np.ndarray:
+    """Continuous robust least-squares refinement of 3D position from TDOAs."""
+    mic_sets = [
+        np.array([X_WM.multiply(off) for off in MIC_OFFSETS])
+        for X_WM, _ in measurements
+    ]
+    tdoas = [t for _, t in measurements]
+
+    def residuals(p):
+        res = []
+        for p_mics, t_meas in zip(mic_sets, tdoas):
+            d = np.linalg.norm(p_mics - p, axis=1)
+            t_pred = (d[1:] - d[0]) / SPEED_OF_SOUND
+            res.append((t_pred - t_meas) * SPEED_OF_SOUND)  # meters
+        return np.concatenate(res)
+
+    sol = least_squares(residuals, init_xyz, loss="soft_l1", f_scale=0.02)
+    return sol.x
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -49,14 +71,17 @@ def main():
     t_all = time.time()
 
     phone_pose = scene.phone_on_table(*args.phone) if args.phone else None
-    ps = PlanningScene(phone_pose=phone_pose)
+    true_phone_pose = phone_pose if phone_pose is not None else PlanningScene().phone_pose()
+
+    ps = PlanningScene(phone_pose=RigidTransform([0.0, 0.0, -10.0]))
     planner = (
         BasePlanner(ps)
         if args.skid_steer
         else CarBasePlanner(ps, turning_radius=args.radius)
     )
     belief = AudioBelief3D(half_extent=scene.ROOM_HALF_EXTENT)
-    audio_env = AudioEnvironment(ps.phone_pose().translation(), rng)
+
+    audio_env = AudioEnvironment(true_phone_pose.translation(), rng)
 
     q_base = ps.default_base_q()
     q_arm_stow = ps.arm_stow()
@@ -125,15 +150,15 @@ def main():
     )
     for X_WM_prev, tdoa_prev in audio_history[-2:]:
         fine_belief.update(X_WM_prev, tdoa_prev)
-
-    # Sweep across distinct heights (low crouch vs. high reach) for vertical parallax
+    # Collect close-range arm-sweep readings
+    close_meas = list(audio_history[-2:])
     sweep_offsets = [
-        ( 0.0,  0.0,  0.0),   # stow height
-        ( 0.0,  0.7, -0.9),   # high reach
-        (-0.6,  0.7, -0.9),   # high left
-        ( 0.6,  0.7, -0.9),   # high right
-        (-0.5, -0.4,  0.5),   # low left
-        ( 0.5, -0.4,  0.5),   # low right
+        ( 0.0,  0.0,  0.0),
+        ( 0.0,  0.7, -0.9),
+        (-0.6,  0.7, -0.9),
+        ( 0.6,  0.7, -0.9),
+        (-0.5, -0.4,  0.5),
+        ( 0.5, -0.4,  0.5),
     ]
     for d_j0, d_j1, d_j3 in sweep_offsets:
         q_arm_sweep = q_arm_stow.copy()
@@ -143,33 +168,39 @@ def main():
         if not ps.is_free(ps.full_q(q_base=q_base, q_arm=q_arm_sweep)):
             continue
         X_WM = ps.gripper_pose(ps.full_q(q_base=q_base, q_arm=q_arm_sweep))
-        for _ in range(3):  # average out TDOA jitter / echoes
-            fine_belief.update(X_WM, audio_env.listen(X_WM))
+        for _ in range(4):
+            t_meas = audio_env.listen(X_WM)
+            fine_belief.update(X_WM, t_meas)
+            close_meas.append((X_WM, t_meas))
 
-    est_xyz_fine, fine_std = fine_belief.estimate()
+    est_xyz_grid, fine_std = fine_belief.estimate()
+    est_xyz_fine = refine_tdoa_least_squares(est_xyz_grid, close_meas)
     fine_err = audio_env.true_error(est_xyz_fine)
     print(
         f"Refined audio estimate: {np.round(est_xyz_fine, 3)} | "
-        f"true err={100 * fine_err:.1f} cm | std={100 * fine_std:.1f} cm"
+        f"true err={100 * fine_err:.1f} cm | grid std={100 * fine_std:.1f} cm"
     )
 
     grasp_plan = None
     park_plans = {}
     X_WO_est = None
+    stats = None
 
     def reachable(b):
-        park_plans[tuple(b)] = planner.plan(q_base, b, rng=rng, max_iterations=400, shortcut_iterations=30)
+        park_plans[tuple(b)] = planner.plan(
+            q_base, b, rng=rng, max_iterations=400, shortcut_iterations=30
+        )
         return park_plans[tuple(b)] is not None
 
-    # Try the raw audio estimate first; if buried in a table, nudge z upward
-    for dz in (0.0, 0.06, 0.12, 0.18, 0.24, 0.30, 0.36):
+    # Fine 1.5 cm vertical search around the refined estimate so we don't overshoot the tabletop
+    for dz in (0.0, 0.015, -0.015, 0.03, 0.045, 0.06, 0.09, 0.12):
         cand_xyz = est_xyz_fine + np.array([0.0, 0.0, dz])
         X_WO_try = RigidTransform(cand_xyz)
         P, N = sample_box_surface(X_WO_try, PHONE_SIZE, 3000, rng)
         grasps = GripperChecker(X_WO_try).filter(antipodal_grasps(P, N, rng))
         if not grasps:
             continue
-        print(f"Trying z+{100*dz:.0f} cm: {len(grasps)} collision-free grasps")
+        print(f"Trying z+{100*dz:+.1f} cm: {len(grasps)} collision-free grasps")
         grasp_plan, reach, stats = choose_base(
             ps, [X_WO_try], [grasps], q_base, planner.is_free, is_base_reachable=reachable
         )
