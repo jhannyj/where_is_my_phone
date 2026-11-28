@@ -32,13 +32,17 @@ class VoxelMap:
         if voxel_size <= 0:
             raise ValueError("voxel_size must be positive")
         self.s = float(voxel_size)
-        self.hits = {}  # (i, j, k) -> number of observations
+        self.hits = {}  # (i, j, k) -> occupied endpoint observations
+        self.free_hits = {}  # (i, j, k) -> free-space ray observations
         self._tree = None
         self._occupied = np.empty((0, 3))
         self._dirty = True
 
+    def _voxel_indices(self, pts_W):
+        return np.floor(pts_W / self.s).astype(int)
+
     def integrate(self, pts_W):
-        """Integrate Nx3 world-frame points into the persistent hit map."""
+        """Integrate Nx3 world-frame occupied points into the hit map."""
         pts_W = np.asarray(pts_W)
         if pts_W.size == 0:
             return
@@ -47,13 +51,94 @@ class VoxelMap:
         pts_W = pts_W[np.isfinite(pts_W).all(axis=1)]
         if len(pts_W) == 0:
             return
-        idx = np.unique(np.floor(pts_W / self.s).astype(int), axis=0)
+        idx = np.unique(self._voxel_indices(pts_W), axis=0)
         for key in map(tuple, idx):
+            self.hits[key] = self.hits.get(key, 0) + 1
+        self._dirty = True
+
+    def integrate_rays(self, origin_W, endpoints_W):
+        """Record free voxels along rays and occupied endpoint observations.
+
+        ``origin_W`` is the camera origin in world coordinates and
+        ``endpoints_W`` is an Nx3 array of valid world-frame depth returns.
+        The origin and endpoint voxels are not marked free. Each voxel is
+        counted at most once per scan, even when many pixel rays cross it.
+        Occupied returns take precedence over free-ray evidence when querying
+        :meth:`observed_free_centers`.
+        """
+        origin_W = np.asarray(origin_W, dtype=float)
+        if origin_W.shape != (3,):
+            raise ValueError("origin_W must have shape (3,)")
+        endpoints_W = np.asarray(endpoints_W, dtype=float)
+        if endpoints_W.size == 0:
+            return
+        if endpoints_W.ndim != 2 or endpoints_W.shape[1] != 3:
+            raise ValueError("endpoints_W must have shape (N, 3)")
+        endpoints_W = endpoints_W[np.isfinite(endpoints_W).all(axis=1)]
+        if len(endpoints_W) == 0:
+            return
+
+        endpoint_idx = np.unique(self._voxel_indices(endpoints_W), axis=0)
+        origin_idx = self._voxel_indices(origin_W[None, :])[0]
+        free_parts = []
+        # Sample at half-voxel spacing. Chunking keeps temporary arrays small
+        # for full-resolution depth images.
+        max_step = self.s * 0.5
+        for start in range(0, len(endpoints_W), 256):
+            points = endpoints_W[start:start + 256]
+            delta = points - origin_W
+            lengths = np.linalg.norm(delta, axis=1)
+            counts = np.ceil(lengths / max_step).astype(int)
+            valid = counts > 1
+            if not np.any(valid):
+                continue
+            points, delta, lengths, counts = (
+                points[valid], delta[valid], lengths[valid], counts[valid]
+            )
+            n_steps = int(counts.max())
+            step_numbers = np.arange(1, n_steps + 1)
+            fractions = step_numbers[None, :] / counts[:, None]
+            within_ray = fractions < 1.0
+            samples = origin_W + fractions[:, :, None] * delta[:, None, :]
+            sample_idx = self._voxel_indices(samples[within_ray])
+            ray_origins = np.repeat(origin_idx[None, :], len(points), axis=0)
+            ray_ends = self._voxel_indices(points)
+            row_idx = np.broadcast_to(np.arange(len(points))[:, None], within_ray.shape)
+            rows = row_idx[within_ray]
+            keep = np.all(sample_idx != ray_origins[rows], axis=1)
+            keep &= np.all(sample_idx != ray_ends[rows], axis=1)
+            if np.any(keep):
+                free_parts.append(sample_idx[keep])
+
+        # Deduplicate across pixels: one observation per voxel per scan.
+        if free_parts:
+            free_idx = np.unique(np.concatenate(free_parts, axis=0), axis=0)
+            # Never let an endpoint from this scan also be counted as free.
+            endpoint_set = {tuple(k) for k in endpoint_idx}
+            free_idx = np.asarray(
+                [k for k in free_idx if tuple(k) not in endpoint_set], dtype=int
+            ).reshape((-1, 3))
+            for key in map(tuple, free_idx):
+                self.free_hits[key] = self.free_hits.get(key, 0) + 1
+
+        for key in map(tuple, endpoint_idx):
             self.hits[key] = self.hits.get(key, 0) + 1
         self._dirty = True
 
     def occupied_centers(self, min_hits: int = MIN_HITS):
         keys = [k for k, n in self.hits.items() if n >= min_hits]
+        if not keys:
+            return np.empty((0, 3))
+        return (np.asarray(keys, dtype=float) + 0.5) * self.s
+
+    def observed_free_centers(self, min_hits: int = 1):
+        """Return ray-observed free voxel centers, excluding hit voxels.
+
+        Any voxel with an occupied endpoint observation is withheld from this
+        result, even if it has not yet reached the occupied-hit threshold.
+        """
+        keys = [k for k, n in self.free_hits.items()
+                if n >= min_hits and k not in self.hits]
         if not keys:
             return np.empty((0, 3))
         return (np.asarray(keys, dtype=float) + 0.5) * self.s
@@ -168,8 +253,8 @@ def in_collision(voxel_map: VoxelMap, robot_geometry_poses_W,
 
     The center of a voxel is checked with a radius of sqrt(3)*voxel_size/2,
     enclosing the voxel cube. This is conservative and may report a collision
-    near a voxel corner. This checks observed occupied space only; it does not
-    treat unknown or unobserved space as free-space evidence.
+    near a voxel corner. Unknown and ray-observed free space are not collision
+    evidence; only occupied endpoints are checked.
     """
     centers = (voxel_map._occupied_centers_cached() if min_hits == MIN_HITS
                else voxel_map.occupied_centers(min_hits=min_hits))
@@ -201,7 +286,7 @@ def points_inside_robot_geometry(points_W, robot_geometry_poses_W,
 
 
 class VoxelMapper(LeafSystem):
-    """Periodically integrate a point cloud after masking robot self-returns."""
+    """Periodically integrate camera rays after masking robot self-returns."""
 
     def __init__(self, voxel_map: VoxelMap, robot_geometries,
                  period: float = MAP_PERIOD):
@@ -212,15 +297,21 @@ class VoxelMapper(LeafSystem):
             "point_cloud", AbstractValue.Make(PointCloud()))
         self.poses_port = self.DeclareAbstractInputPort(
             "body_poses", AbstractValue.Make([RigidTransform()]))
+        self.camera_pose_port = self.DeclareAbstractInputPort(
+            "camera_pose", AbstractValue.Make(RigidTransform()))
         self.DeclarePeriodicPublishEvent(period, 0.0, self._update)
 
     def _update(self, context):
         cloud = self.cloud_port.Eval(context)
         body_poses = self.poses_port.Eval(context)
+        X_WC = self.camera_pose_port.Eval(context)
         pts_W = np.asarray(cloud.xyzs()).T
-        pts_W = pts_W[np.isfinite(pts_W).all(axis=1)]
+        valid = np.isfinite(pts_W).all(axis=1)
+        pts_W = pts_W[valid]
         if len(pts_W) == 0:
             return
         geometry_poses_W = robot_geometry_poses(body_poses, self.robot_geometries)
         pts_W = pts_W[~points_inside_robot_geometry(pts_W, geometry_poses_W)]
-        self.map.integrate(pts_W)
+        if len(pts_W) == 0:
+            return
+        self.map.integrate_rays(X_WC.translation(), pts_W)

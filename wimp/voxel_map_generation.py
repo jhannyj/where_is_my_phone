@@ -111,6 +111,8 @@ def build():
                     mapper.GetInputPort("point_cloud"))
     builder.Connect(plant.get_body_poses_output_port(),
                     mapper.GetInputPort("body_poses"))
+    builder.Connect(camera_pose.GetOutputPort("camera_pose"),
+                    mapper.GetInputPort("camera_pose"))
 
     diagram = builder.Build()
     return diagram, plant, scene_graph, voxel_map, robot_bodies
@@ -132,7 +134,12 @@ def main():
         plant.SetPositions(plant_context, q)
         t += MAP_PERIOD
         simulator.AdvanceTo(t)
-        print(f"t={t:.1f} occupied voxels: {len(voxel_map.occupied_centers())}")
+        print(
+            f"t={t:.1f} occupied voxels: "
+            f"{len(voxel_map.occupied_centers())}, "
+            f"observed free voxels: "
+            f"{len(voxel_map.observed_free_centers())}"
+        )
 
     # Evaluate the real registered robot collision shapes at another base pose.
     q[indices.base_q[0]] = -2.0
