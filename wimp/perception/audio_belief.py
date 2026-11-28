@@ -9,11 +9,16 @@ from wimp.perception.audio_sensor import MIC_OFFSETS, SPEED_OF_SOUND
 class AudioBelief3D:
     def __init__(
         self,
+        # half_extent: float = 5.0,
+        # z_range: tuple[float, float] = (0.0, 1.6),
+        # resolution: float = 0.2,
+        # sigma_tdoa: float = 8e-5,
+        # outlier_weight: float = 0.05,  # protects against multipath/echo spikes
         half_extent: float = 5.0,
         z_range: tuple[float, float] = (0.0, 1.6),
         resolution: float = 0.2,
-        sigma_tdoa: float = 8e-5,
-        outlier_weight: float = 0.05,  # protects against multipath/echo spikes
+        sigma_tdoa: float = 5e-5,     # matches 0.2 m voxel quantization
+        outlier_weight: float = 0.01,
     ):
         xs = np.arange(-half_extent, half_extent + 1e-9, resolution)
         ys = np.arange(-half_extent, half_extent + 1e-9, resolution)
@@ -27,13 +32,20 @@ class AudioBelief3D:
 
     @classmethod
     def from_local_box(
+        # cls,
+        # center_xyz: np.ndarray,
+        # half_xy: float = 0.5,
+        # half_z: float = 0.3,
+        # resolution: float = 0.025,
+        # sigma_tdoa: float = 5e-5,
+        # outlier_weight: float = 0.05,
         cls,
         center_xyz: np.ndarray,
         half_xy: float = 0.5,
         half_z: float = 0.3,
         resolution: float = 0.025,
-        sigma_tdoa: float = 5e-5,
-        outlier_weight: float = 0.05,
+        sigma_tdoa: float = 1.5e-5,
+        outlier_weight: float = 0.01,
     ):
         """Create a fine-grained 3D grid centered on a coarse audio estimate."""
         obj = cls.__new__(cls)
@@ -71,9 +83,17 @@ class AudioBelief3D:
             self.prob[:] = 1.0 / len(self.prob)
 
     def estimate(self) -> tuple[np.ndarray, float]:
-        """Returns (weighted_mean_xyz, 3D_std_dev_meters)."""
-        mean = self.prob @ self.points
-        var = np.sum(self.prob * np.sum((self.points - mean) ** 2, axis=1))
+        """Returns (peak_region_mean_xyz, 3D_std_dev_meters)."""
+        p_max = float(np.max(self.prob))
+        # Focus on the peak region so cone tails / outlier floor don't bias z downward
+        mask = self.prob >= (0.5 * p_max)
+        w = self.prob[mask]
+        w = w / np.sum(w)
+        mean = w @ self.points[mask]
+
+        # Keep full-grid std so Phase 1 still knows when overall uncertainty has collapsed
+        full_mean = self.prob @ self.points
+        var = np.sum(self.prob * np.sum((self.points - full_mean) ** 2, axis=1))
         return mean, float(np.sqrt(var))
 
     def snapshot(self) -> tuple[np.ndarray, np.ndarray, float]:

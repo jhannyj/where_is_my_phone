@@ -21,7 +21,6 @@ from wimp.planning.base_planner import BasePlanner
 from wimp.planning.car_base_planner import CarBasePlanner
 from wimp.planning.planning_scene import PlanningScene
 
-
 def rank_exploratory_waypoints(
     ps: PlanningScene,
     q_base: np.ndarray,
@@ -32,10 +31,13 @@ def rank_exploratory_waypoints(
     n_samples: int = 180,
     top_k: int = 10,
 ) -> list[np.ndarray]:
-    """Sample collision-free vantage points across the room and return the top_k
-    ranked by parallax (angular diversity) + approach to the estimated phone."""
+    """Sample collision-free waypoints that arc smoothly toward the estimated
+    phone while building gentle parallax (avoiding sharp turns and reversing)."""
     lo, hi = -scene.ROOM_HALF_EXTENT + 0.5, scene.ROOM_HALF_EXTENT - 0.5
     target = est_xyz[:2]
+    cur_xy = q_base[:2]
+    cur_yaw = float(q_base[2])
+    cur_dist = float(np.linalg.norm(cur_xy - target))
 
     prev_angles = [
         np.arctan2(p[1] - target[1], p[0] - target[0]) for p in visited_xy
@@ -43,65 +45,55 @@ def rank_exploratory_waypoints(
 
     scored = []
     for i in range(n_samples):
-        if i < 60:
-            # Ring around the estimated phone (good for closing in / orbiting)
-            r = rng.uniform(0.9, 2.5)
+        if i < 120:
+            # Moderate step forward/arcing around the robot (1.0 - 2.2 m)
+            r = rng.uniform(1.0, 2.2)
+            # Bias angles toward the general direction of the estimated phone
+            to_target = np.arctan2(target[1] - cur_xy[1], target[0] - cur_xy[0])
+            th = to_target + rng.uniform(-1.3, 1.3)
+            xy = np.clip(cur_xy + r * np.array([np.cos(th), np.sin(th)]), lo, hi)
+        else:
+            # Ring around the estimated phone for final close-in
+            r = rng.uniform(0.9, 1.8)
             th = rng.uniform(-np.pi, np.pi)
             xy = np.clip(target + r * np.array([np.cos(th), np.sin(th)]), lo, hi)
-        elif i < 130:
-            # Ring around the robot (good for smooth local exploration)
-            r = rng.uniform(1.2, 3.5)
-            th = rng.uniform(-np.pi, np.pi)
-            xy = np.clip(q_base[:2] + r * np.array([np.cos(th), np.sin(th)]), lo, hi)
-        else:
-            # Whole room fallback (prevents ever getting boxed in)
-            xy = rng.uniform(lo, hi, size=2)
 
         dist_to_target = float(np.linalg.norm(xy - target))
-        dist_to_robot = float(np.linalg.norm(xy - q_base[:2]))
-        if dist_to_target < 0.7 or dist_to_robot < 0.6:
+        dist_to_robot = float(np.linalg.norm(xy - cur_xy))
+        if dist_to_target < 0.8 or dist_to_robot < 0.7:
             continue
 
-        # Face the direction of travel when exploring, or face the phone when close
-        if std > 0.6 and dist_to_target > 1.8:
-            yaw = float(np.arctan2(xy[1] - q_base[1], xy[0] - q_base[0]))
-        else:
-            yaw = float(np.arctan2(target[1] - xy[1], target[0] - xy[0]))
-
-        cand = np.array([xy[0], xy[1], yaw])
+        # Always end facing the direction of travel so Reeds-Shepp drives forward smoothly
+        travel_yaw = float(np.arctan2(xy[1] - cur_xy[1], xy[0] - cur_xy[0]))
+        cand = np.array([xy[0], xy[1], travel_yaw])
         if not ps.is_free(ps.full_q(q_base=cand)):
             continue
 
-        # Parallax: minimum angular separation from all previous listening spots
+        # Penalize sharp turns / reversing relative to current car heading
+        heading_diff = abs((travel_yaw - cur_yaw + np.pi) % (2 * np.pi) - np.pi)
+
+        # Gentle parallax: reward moderate angular change (up to ~40 deg, not 90 deg)
         ang = np.arctan2(xy[1] - target[1], xy[0] - target[0])
         ang_diffs = [abs((ang - pa + np.pi) % (2 * np.pi) - np.pi) for pa in prev_angles]
-        min_ang_sep = min(min(ang_diffs), np.pi / 2) if ang_diffs else np.pi / 2
+        min_ang_sep = min(min(ang_diffs), 0.7) if ang_diffs else 0.7
 
-        # Penalize revisiting spots we've already listened from
+        # Progress toward the target (want to steadily close in to ~1.1 m)
+        progress = cur_dist - dist_to_target
+
         min_visit_dist = min(float(np.linalg.norm(xy - p)) for p in visited_xy)
-        revisit_pen = -2.0 if min_visit_dist < 0.8 else 0.0
+        revisit_pen = -3.0 if min_visit_dist < 0.8 else 0.0
 
-        if std > 0.6:
-            # High uncertainty: prioritize new viewing angles (parallax)
-            score = (
-                3.0 * min_ang_sep
-                - 0.4 * abs(dist_to_target - 1.5)
-                - 0.2 * dist_to_robot
-                + revisit_pen
-            )
-        else:
-            # Low uncertainty: close in to ~1.0 m for RGB-D camera handoff
-            score = (
-                0.8 * min_ang_sep
-                - 1.2 * abs(dist_to_target - 1.0)
-                - 0.25 * dist_to_robot
-                + revisit_pen
-            )
+        score = (
+            1.4 * progress
+            + 1.2 * min_ang_sep
+            - 1.2 * heading_diff
+            - 0.3 * abs(dist_to_robot - 1.5)
+            + revisit_pen
+        )
         scored.append((score, cand))
 
     scored.sort(key=lambda x: x[0], reverse=True)
     return [cand for _, cand in scored[:top_k]]
-
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])

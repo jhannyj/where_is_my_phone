@@ -121,19 +121,19 @@ def main():
     # --- Phase 2: Close-range audio refinement + blind audio grasp ----------
     print("\n=== Phase 2: Close-Range Audio Refinement & Grasp ===")
     fine_belief = AudioBelief3D.from_local_box(
-    est_xyz, half_xy=0.5, half_z=0.45, resolution=0.025
-)
-    for X_WM_prev, tdoa_prev in audio_history:
+        est_xyz, half_xy=0.5, half_z=0.45, resolution=0.025, sigma_tdoa=3e-5
+    )
+    for X_WM_prev, tdoa_prev in audio_history[-2:]:
         fine_belief.update(X_WM_prev, tdoa_prev)
 
-    # Sweep the arm across wide horizontal + vertical poses for tight 3D parallax
+    # Sweep across distinct heights (low crouch vs. high reach) for vertical parallax
     sweep_offsets = [
-        ( 0.0,  0.0,  0.0),
-        (-0.8,  0.3, -0.4),
-        ( 0.8,  0.3, -0.4),
-        (-0.5, -0.2,  0.4),
-        ( 0.5, -0.2,  0.4),
-        ( 0.0,  0.5, -0.6),
+        ( 0.0,  0.0,  0.0),   # stow height
+        ( 0.0,  0.7, -0.9),   # high reach
+        (-0.6,  0.7, -0.9),   # high left
+        ( 0.6,  0.7, -0.9),   # high right
+        (-0.5, -0.4,  0.5),   # low left
+        ( 0.5, -0.4,  0.5),   # low right
     ]
     for d_j0, d_j1, d_j3 in sweep_offsets:
         q_arm_sweep = q_arm_stow.copy()
@@ -158,11 +158,11 @@ def main():
     X_WO_est = None
 
     def reachable(b):
-        park_plans[tuple(b)] = planner.plan(q_base, b, rng=rng, max_iterations=3000)
+        park_plans[tuple(b)] = planner.plan(q_base, b, rng=rng, max_iterations=400, shortcut_iterations=30)
         return park_plans[tuple(b)] is not None
 
     # Try the raw audio estimate first; if buried in a table, nudge z upward
-    for dz in (0.0, 0.08, 0.16, 0.24, 0.32):
+    for dz in (0.0, 0.06, 0.12, 0.18, 0.24, 0.30, 0.36):
         cand_xyz = est_xyz_fine + np.array([0.0, 0.0, dz])
         X_WO_try = RigidTransform(cand_xyz)
         P, N = sample_box_surface(X_WO_try, PHONE_SIZE, 3000, rng)
