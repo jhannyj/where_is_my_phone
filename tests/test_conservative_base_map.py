@@ -1,47 +1,30 @@
 """Tests for the independent, conservative 2D base safety map."""
 
-import numpy as np
-
-from wimp.planning.conservative_base_map import (
-    CellState,
-    ConservativeBaseMap,
-)
+from wimp.planning.conservative_base_map import OCCUPIED, ConservativeBaseMap
 
 
-def test_unknown_cells_are_not_safe():
-    grid = ConservativeBaseMap(resolution=0.1, footprint_radius=0.0,
-                               clearance=0.0)
+def test_unknown_blocks_but_observed_free_is_safe():
+    grid = ConservativeBaseMap(0.1, 0.0, clearance=0.0)
     assert not grid.is_safe([0.05, 0.05])
-
-    grid.observe_free_cells([(0, 0)])
+    grid.observe_free([(0, 0)])
     assert grid.is_safe([0.05, 0.05])
 
 
-def test_footprint_and_clearance_block_nearby_occupied_cell():
-    grid = ConservativeBaseMap(resolution=0.1, footprint_radius=0.15,
-                               clearance=0.05)
-    base_xy = np.array([0.5, 0.5])
-    cells = grid.footprint_cells(base_xy)
-    assert (5, 5) in cells
-    assert (7, 5) in cells  # 20 cm from center: radius + clearance.
-    grid.observe_free_cells(cells)
+def test_footprint_clearance_and_occupied_wins():
+    grid = ConservativeBaseMap(0.1, 0.15, clearance=0.05)
+    base_xy = [0.5, 0.5]
+    footprint = grid.footprint_cells(base_xy)
+    assert (5, 5) in footprint and (7, 5) in footprint
+    grid.observe_free(footprint)
     assert grid.is_safe(base_xy)
-
-    grid.observe_occupied_cells([(7, 5)])
-    assert grid.cell_state((7, 5)) == CellState.OCCUPIED
+    grid.observe_occupied([(7, 5)])
+    grid.observe_free([(7, 5)])
+    assert grid.cell_state((7, 5)) == OCCUPIED
     assert not grid.is_safe(base_xy)
 
 
-def test_occupied_observation_overrides_free_and_stays_occupied():
-    grid = ConservativeBaseMap(resolution=1.0, footprint_radius=0.0,
-                               clearance=0.0)
-    grid.observe_free_cells([(0, 0)])
-    grid.observe_occupied_cells([(0, 0)])
-    grid.observe_free_cells([(0, 0)])
-    assert grid.cell_state((0, 0)) == CellState.OCCUPIED
-
-
-def test_world_to_cell_honors_grid_origin():
-    grid = ConservativeBaseMap(resolution=0.5, footprint_radius=0.0,
-                               clearance=0.0, origin_xy=(-1.0, 2.0))
+def test_world_to_cell_uses_origin_and_point_observations():
+    grid = ConservativeBaseMap(0.5, 0.0, clearance=0.0, origin_xy=(-1.0, 2.0))
     assert grid.world_to_cell([-0.75, 2.25]) == (0, 0)
+    grid.observe_free_points([[-0.75, 2.25]])
+    assert grid.is_safe([-0.75, 2.25])
