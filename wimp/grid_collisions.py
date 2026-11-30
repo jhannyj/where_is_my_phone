@@ -219,6 +219,7 @@ def generate_top_surface_grid(grid_size=GRID_SIZE, edge_inset=EDGE_INSET):
 
     return diagram, builder, cells
 
+# check if grid appears on objects as expected
 
 def main():
     diagram, builder, cells = generate_top_surface_grid()

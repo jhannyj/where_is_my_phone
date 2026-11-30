@@ -2,25 +2,42 @@
 Probabilistic object search with next-best-view (NBV) selection.
 
 Pieces (each is one function below):
-  make_cells()           where the phone could be (grid on flat surfaces)
-  make_viewpoints()      where the robot could stand and look from
+  make_cells()           where the phone could be (grid on flat surfaces) --> import grid_collisions.py
   visibility_matrix()    P[v, c] = chance a look from v detects a phone at c
   travel_time()          rough time to drive from the current pose to each viewpoint
   select_next_viewpoint() best (belief covered) / (time) viewpoint
   update_after_miss()    lower belief where the robot looked and saw nothing
   apply_audio_likelihood() the ONLY place audio touches the search
 
-Runs with numpy only, using a FAKE detector, so you can debug the search
-logic before wiring in Drake. Every "TODO(drake)" marks where to plug in the
-real thing.
+Idea: 
+    - Cells are a grid on the flat surfaces in the room (floor, tables, counters).
+    - The robot maintains a belief distribution over the cells (equal belief that a phone is in any cell).
+    - It chooses the next viewpoint to maximize (belief covered) / (time to get there + look time).
+    - (Viewpoints are a grid of collision-free robot poses (x, y, yaw))
+    - It drives there, looks, and updates the belief based on what it sees.
+    - Repeat until the phone is found or no viewpoint covers any remaining belief.
 
 All furniture sizes below are PLACEHOLDERS. Replace them (or replace
 make_cells / is_collision_free entirely) using the collision boxes from Drake.
 """
 
 
+
+from grid_collisions import *
 import numpy as np
 rng = np.random.default_rng(0)
+from pydrake.all import (
+    AddMultibodyPlantSceneGraph,
+    DiagramBuilder,
+    LoadModelDirectives,
+    SceneGraphCollisionChecker
+    MeshcatVisualizer,
+    MeshcatVisualizerParams,
+    Parser,
+    ProcessModelDirectives,
+    Rgba,
+    Role
+)
 
 
 ROOM = (-5.0, 5.0, -5.0, 5.0)        # x_min, x_max, y_min, y_max (from the yaml)
@@ -56,19 +73,25 @@ MAX_DETECT = 0.95                    # never 1.0, so belief never hits exactly 0
 SMOKE = 1.0                          # 1 = clear air, smaller = smokier
 
 
+
 def wrap(a):
     """Wrap angles to [-pi, pi]."""
     return (a + np.pi) % (2 * np.pi) - np.pi
 
 
+# is this necessary?
 def inside_rect(xy, center, size, margin=0.0):
     """True for points inside an axis-aligned rectangle grown by `margin`."""
     return (np.abs(xy[:, 0] - center[0]) < size[0] / 2 + margin) & \
            (np.abs(xy[:, 1] - center[1]) < size[1] / 2 + margin)
 
+def make_cells():
+    grid = generate_top_surface_grid(grid_size=CELL_SPACING, edge_inset=0.05)
+    return grid
 
 
 # Viewpoints where the robot can stand and look from 
+
 
 def is_collision_free(x, y, yaw):
     """Rough check: robot circle vs. furniture rectangles and room walls.
@@ -165,10 +188,38 @@ def apply_audio_likelihood(b, likelihood):
     b = b * likelihood
     return b / b.sum()
 
+def red_mask():
+    """Return a boolean mask of red pixels in the image."""
+    pixels_from_cam = get_image_from_camera()  # Placeholder function to get the image from the camera
+
+    red_threshold = 200  # Placeholder threshold for red channel
+    red_pixels = pixels_from_cam[:, :, 0] > red_threshold # Assuming no need to loop; might need to check shape + blue green channels
+    # want red_pixels to be a 2D boolean array where True indicates red pixels
+    return red_pixels # returning array
+
 # Demo loop with a FAKE detector
 
-"""
 def main(max_steps=60):
+    # Set up the scene
+    builder = DiagramBuilder()
+    diagram = builder.AddSystem(DiagramBuilder())
+    plant, scene_graph = AddMultibodyPlantSceneGraph(builder, time_step=0.0)
+    parser = Parser(plant)
+    directives = LoadModelDirectives("scene.sdf.dmd.yaml")
+    ProcessModelDirectives(directives, parser)
+    parser.AddModels("mobile_manipulator.dmd.yaml") # --> adding robot model this way works?
+    context = diagram.CreateDefaultContext() 
+    plant_context = plant.GetMyContextFromRoot(context)
+    plant.Finalize()
+
+    def is_collision_free(x, y, yaw):
+        # Use Drake collision checking to determine if the robot at (x, y, yaw) is collision-free
+        checker = SceneGraphCollisionChecker()
+        return checker.CheckConfigCollisionFree()
+
+    #
+
+    # get cells and viewpoints
     cells = make_cells()
     viewpoints = make_viewpoints()
     P = visibility_matrix(viewpoints, cells)
@@ -192,14 +243,14 @@ def main(max_steps=60):
         # TODO(drake): drive there with the real base planner, then run the
         # real red detector on the real camera image.
         pose = viewpoints[v]
-        found = rng.random() < P[v, true_c]            # fake detector
+        #found = red_mask.sum() > threshold: # threshold is a hyperparameter to tune, maybe 5% of the image area
+        found = rng.random() < P[v, true_c] # REPLACE: WANT THIS TO BE TRUE IF THERE IS A CERTAIN AMT OF RED PIXELS IN THE IMAGE 
         print(f"step {step:2d}: view {pose.round(2)}  covers {chance:.3f}  found={found}")
         if found:
-            print("Found it. Next: depth -> phone position -> D-014 parking -> grasp.")
+            print("Found it.") #Next: USE DEPTH CAMERA TO GET THE POSITION OF THE PHONE AND THEN PARK AND GRASP
             break
         b = update_after_miss(b, P, v)
 
 
 if __name__ == "__main__":
     main()
-"""
