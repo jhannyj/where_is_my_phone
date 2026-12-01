@@ -6,8 +6,10 @@ occlusion, simulated in Drake. 6.4210 final project, Team 2.1.
 
 **Current status:** the robot can drive to the phone, grasp it and lift it,
 with the phone's pose known (16/16 random poses on the coffee table).
-Perception (voxel map, phone detection, smoke, audio) is next. Every
-robotics design choice and its reasoning is in
+Visual and audio-visual search now check rendered RGB frames for red pixels
+using a base-mounted virtual camera; grasp pose estimation still uses
+privileged phone pose information, and depth-based mapping and smoke effects
+remain to be integrated. Every robotics design choice and its reasoning is in
 [`docs/DECISIONS.md`](docs/DECISIONS.md).
 
 ---
@@ -203,6 +205,7 @@ Enter in the terminal to quit.
 | `wimp/planning/` | `rrt_connect.py` (generic RRT-Connect + shortcutting), `diff_drive.py` (skid-steer turn-drive-turn steering), `reeds_shepp.py` (car-like forward/reverse arc steering), `base_planner.py` (skid-steer base planner), `car_base_planner.py` (Reeds-Shepp base planner), `arm_planner.py`, `planning_scene.py` (shared collision checker). |
 | `wimp/grasping/` | `antipodal.py` (grasp sampling), `gripper_checker.py`, `kinematics.py` (IK, differential IK), `base_placement.py` (where to park). |
 | `wimp/sim.py` | Physics simulation with joint PD control. |
+| `wimp/perception/zed_detector.py` | Rendered RGB red-pixel detector using a virtual stand-in at the NBV camera pose. |
 | `wimp/fetch_phone.py`, `wimp/drive_to_goal.py` | The demos above. |
 | `view_robot.py` | Robot model viewer. |
 | `tests/` | Unit tests. |

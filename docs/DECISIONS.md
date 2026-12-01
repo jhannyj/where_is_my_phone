@@ -337,6 +337,38 @@ skid-steer-feasible motions; that is the kinematic model of the base.
 
 ---
 
+## D-016 Visual phone detection by red pixels ✅
+
+**Context:** Search previously sampled a detection success using the true
+phone cell and a visibility probability. The search should instead detect the
+phone from rendered camera images.
+
+| Option | Pros | Cons |
+|---|---|---|
+| **Count red-dominant pixels in a rendered RGB frame** | Uses the phone's visible color and naturally includes camera view and scene occlusion | Sensitive to rendering, lighting, range, and the pixel threshold |
+| Keep sampling the visibility probability | Cheap and already integrated with NBV | Does not test visual detection or occlusion |
+| Use the wrist-mounted ZED now | Matches the current robot description | Its stowed-arm view does not match NBV's forward-facing camera model |
+
+**Decision:** render one RGB image at each search pose from a virtual camera
+at the base pose NBV already assumes (0.3 m forward, 0.9 m above the floor,
+pitched 20 degrees down). Count pixels with R >= 80 and R > 1.5 × G and
+R > 1.5 × B. This red-dominance mask is used because Drake's rendered phone
+reaches only about R = 143, so an absolute R > 200 cutoff never matches. A
+detection requires a seeded, uniformly sampled minimum count in the inclusive
+range 20–100 pixels, drawn once per run and held fixed across that run's
+viewpoints. The color and count thresholds are configurable as
+`RED_MIN_INTENSITY`, `RED_DOMINANCE_RATIO`, and `RED_PIXEL_THRESHOLD_RANGE`
+in `wimp/perception/zed_detector.py`.
+
+This virtual camera is a stand-in; the wrist-mounted ZED can replace it when
+its final mount and relation to NBV are defined.
+
+**Revisit if:** red pixels from other scene objects cause false positives, or
+the phone is missed at useful distances. Then evaluate color segmentation
+alternatives and calibrate the threshold using rendered examples.
+
+---
+
 ## Planned experiments (to revisit once real challenges show up)
 
 These choices were made to make progress. Jhanny noted that, since this is

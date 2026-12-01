@@ -1,0 +1,157 @@
+"""Red-phone detection from a rendered virtual-camera RGB frame."""
+
+import numpy as np
+from pydrake.all import (
+    AddMultibodyPlantSceneGraph,
+    CameraInfo,
+    ClippingRange,
+    ColorRenderCamera,
+    DepthRange,
+    DepthRenderCamera,
+    DiagramBuilder,
+    MakeRenderEngineVtk,
+    Parser,
+    RenderCameraCore,
+    RenderEngineVtkParams,
+    RgbdSensor,
+    RigidTransform,
+    RotationMatrix,
+)
+
+from wimp import scene
+from wimp.NBV_Selection import (
+    CAM_HEIGHT,
+    CAM_OFFSET_XY,
+    CAM_PITCH,
+    FAR,
+    FOV_Y,
+    IMG_H,
+    IMG_W,
+    red_mask,
+)
+
+CAMERA_MAX_RANGE = FAR
+RED_MIN_INTENSITY = 80
+RED_DOMINANCE_RATIO = 1.5
+X_OPTICAL_FROM_CAMERA = RigidTransform(
+    RotationMatrix(
+        np.array([
+            [0, 0, 1],
+            [-1, 0, 0],
+            [0, -1, 0],
+        ])
+    )
+)
+
+# Draw one reproducible detection threshold per run from this inclusive range.
+RED_PIXEL_THRESHOLD_RANGE = (20, 100)
+
+
+def count_red_pixels(rgb_image: np.ndarray) -> int:
+    """Count pixels passing the shared red-color mask."""
+    return int(
+        np.count_nonzero(
+            red_mask(rgb_image, RED_MIN_INTENSITY, RED_DOMINANCE_RATIO)
+        )
+    )
+
+
+def draw_red_pixel_threshold(
+    seed: int,
+    threshold_range: tuple[int, int] | None = None,
+) -> int:
+    """Draw a reproducible inclusive minimum-pixel threshold for one run."""
+    if threshold_range is None:
+        threshold_range = RED_PIXEL_THRESHOLD_RANGE
+    low, high = threshold_range
+    if low < 0 or high < low:
+        raise ValueError(
+            "threshold_range must contain non-negative values with high >= low"
+        )
+    return int(np.random.default_rng(seed).integers(low, high + 1))
+
+
+class VirtualZedRedPixelDetector:
+    """Render NBV's base-mounted virtual camera as a temporary ZED stand-in."""
+
+    def __init__(self, phone_pose=None, seed: int = 0):
+        self.minimum_red_pixels = draw_red_pixel_threshold(seed)
+
+        builder = DiagramBuilder()
+        plant, scene_graph = AddMultibodyPlantSceneGraph(builder, time_step=1e-3)
+        parser = Parser(plant)
+        scene.load_scene(parser, phone_pose=phone_pose)
+        plant.Finalize()
+
+        scene_graph.AddRenderer(
+            "zed_renderer", MakeRenderEngineVtk(RenderEngineVtkParams())
+        )
+
+        info = CameraInfo(width=IMG_W, height=IMG_H, fov_y=FOV_Y)
+        core = RenderCameraCore(
+            "zed_renderer",
+            info,
+            ClippingRange(0.1, CAMERA_MAX_RANGE + 1.0),
+            RigidTransform(),
+        )
+        color_camera = ColorRenderCamera(core, show_window=False)
+        depth_camera = DepthRenderCamera(
+            core, DepthRange(0.1, CAMERA_MAX_RANGE)
+        )
+        base_instance = plant.GetModelInstanceByName(scene.BASE_INSTANCE)
+        base_body = plant.GetBodyByName("chassis_link", base_instance)
+        default_plant_context = plant.CreateDefaultContext()
+        q_base0 = plant.GetPositions(default_plant_context)[
+            scene.robot_indices(plant).base_q
+        ]
+        X_WChassis = plant.CalcRelativeTransform(
+            default_plant_context,
+            plant.world_frame(),
+            base_body.body_frame(),
+        )
+        X_WBase = RigidTransform(
+            RotationMatrix.MakeZRotation(q_base0[2]),
+            [q_base0[0], q_base0[1], 0.0],
+        )
+        X_BaseCamera = RigidTransform(
+            RotationMatrix.MakeYRotation(CAM_PITCH),
+            [CAM_OFFSET_XY[0], CAM_OFFSET_XY[1], CAM_HEIGHT],
+        ) @ X_OPTICAL_FROM_CAMERA
+        X_ChassisCamera = (
+            X_WChassis.inverse() @ X_WBase @ X_BaseCamera
+        )
+        self.camera = builder.AddSystem(
+            RgbdSensor(
+                plant.GetBodyFrameIdOrThrow(base_body.index()),
+                X_ChassisCamera,
+                color_camera,
+                depth_camera,
+            )
+        )
+        builder.Connect(
+            scene_graph.get_query_output_port(),
+            self.camera.query_object_input_port(),
+        )
+
+        self.diagram = builder.Build()
+        self.context = self.diagram.CreateDefaultContext()
+        self.plant = plant
+        self.plant_context = plant.GetMyMutableContextFromRoot(self.context)
+        self.robot_indices = scene.robot_indices(plant)
+        self.q_template = plant.GetPositions(self.plant_context).copy()
+        self.camera_context = self.camera.GetMyContextFromRoot(self.context)
+
+    def count_red_pixels(self, q_base: np.ndarray, q_arm: np.ndarray) -> int:
+        """Set the robot pose, render one RGB frame, and count masked red pixels."""
+        q = self.q_template.copy()
+        q[self.robot_indices.base_q] = q_base
+        q[self.robot_indices.arm_q] = q_arm
+        self.plant.SetPositions(self.plant_context, q)
+
+        image = self.camera.color_image_output_port().Eval(self.camera_context)
+        return count_red_pixels(np.asarray(image.data))
+
+    def detects_phone(self, q_base: np.ndarray, q_arm: np.ndarray) -> tuple[bool, int]:
+        """Return whether this frame passes the run's threshold and its red count."""
+        red_pixels = self.count_red_pixels(q_base, q_arm)
+        return red_pixels >= self.minimum_red_pixels, red_pixels

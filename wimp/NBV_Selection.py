@@ -8,12 +8,8 @@ configuration as the navigation planner. See wimp.planning.planning_scene.
 from functools import lru_cache
 
 import numpy as np
-from pydrake.all import RigidTransform, RotationMatrix
-
 from wimp.grid_collisions import generate_top_surface_grid
 from wimp.planning.planning_scene import PlanningScene
-
-rng = np.random.default_rng(0)
 
 ROOM = (-5.0, 5.0, -5.0, 5.0)        # x_min, x_max, y_min, y_max
 VIEW_SPACING = 0.5                   # m between candidate viewpoints
@@ -31,13 +27,6 @@ HFOV, VFOV = np.deg2rad(90), np.deg2rad(60)
 NEAR, FAR = 0.3, 5.0
 
 IMG_W, IMG_H, FOV_Y = 320, 240, np.pi / 3
-
-# Camera optical frame relative to the camera body frame.
-X_BODY_CAM = RigidTransform(RotationMatrix(np.array([
-    [0, 0, 1],
-    [-1, 0, 0],
-    [0, -1, 0],
-])))
 
 # Detection model parameters.
 FULL_RANGE, ZERO_RANGE = 2.0, 5.0    # 100% detection up to 2 m, 0% beyond 5 m
@@ -170,15 +159,21 @@ def apply_audio_likelihood(b, likelihood):
     return posterior / total
 
 
-def red_mask(rgb_image, red_threshold=200, gb_max=100):
-    """Return a 2D boolean mask of red pixels in an (H, W, 3+) RGB/RGBA image."""
+def red_mask(rgb_image, min_red=80, dominance_ratio=1.5):
+    """Mask sufficiently bright pixels whose red channel dominates green and blue."""
     r = rgb_image[:, :, 0]
     g = rgb_image[:, :, 1]
     b = rgb_image[:, :, 2]
-    return (r > red_threshold) & (g < gb_max) & (b < gb_max)
+    return (
+        (r >= min_red)
+        & (r > dominance_ratio * g)
+        & (r > dominance_ratio * b)
+    )
 
 
 def main(max_steps=60):
+    from wimp.perception.zed_detector import VirtualZedRedPixelDetector
+
     cells = make_cells()
     viewpoints = make_viewpoints()
     if not len(cells):
@@ -195,9 +190,8 @@ def main(max_steps=60):
 
     b = np.full(len(cells), 1.0 / len(cells))
     pose = _planning_scene().default_base_q()
-    true_c = int(np.argmin(np.linalg.norm(
-        cells - np.array([2.8, 0.0, 0.45]), axis=1
-    )))
+    detector = VirtualZedRedPixelDetector(seed=0)
+    q_arm = detector.q_template[detector.robot_indices.arm_q]
 
     for step in range(max_steps):
         v, chance = select_next_viewpoint(b, P, pose, viewpoints)
@@ -205,10 +199,10 @@ def main(max_steps=60):
             print("No viewpoint covers any remaining belief.")
             break
         pose = viewpoints[v]
-        found = rng.random() < P[v, true_c]
+        found, red_pixels = detector.detects_phone(pose, q_arm)
         print(
             f"step {step:2d}: view {pose.round(2)}  "
-            f"covers {chance:.3f}  found={found}"
+            f"covers {chance:.3f}  red_pixels={red_pixels}  found={found}"
         )
         if found:
             print("Found it.")

@@ -34,6 +34,10 @@ from wimp.planning.arm_planner import plan_arm_path, time_arm_path
 from wimp.planning.base_planner import BasePlanner
 from wimp.planning.car_base_planner import CarBasePlanner
 from wimp.planning.planning_scene import PlanningScene
+from wimp.perception.zed_detector import (
+    RED_PIXEL_THRESHOLD_RANGE,
+    VirtualZedRedPixelDetector,
+)
 from wimp.NBV_Selection import (
     make_cells,
     make_viewpoints,
@@ -195,9 +199,12 @@ def main():
         phone_pose = None
 
     true_phone_pose = phone_pose if phone_pose is not None else PlanningScene().phone_pose()
-
-    # Evaluation-only cell index for simulated camera detection
-    true_c = int(np.argmin(np.linalg.norm(cells - true_phone_pose.translation(), axis=1)))
+    detector = VirtualZedRedPixelDetector(phone_pose=phone_pose, seed=args.seed)
+    print(
+        f"Virtual ZED red-pixel threshold: {detector.minimum_red_pixels} "
+        f"(configured range {RED_PIXEL_THRESHOLD_RANGE})",
+        flush=True,
+    )
 
     b = np.full(len(cells), 1.0 / len(cells))
     q_base = ps.default_base_q()
@@ -279,10 +286,10 @@ def main():
 
         # Visual detection check at actual continuous pose q_base
         p_vis = visibility_matrix(q_base[None, :], cells)[0]
-        found = bool(rng.random() < p_vis[true_c])
+        found, red_pixels = detector.detects_phone(q_base, q_arm_stow)
         print(
             f"Step {step:2d} (look) : Grid {active_grid} | pose={np.round(q_base, 2)} | "
-            f"p_det={p_vis[true_c]:.3f} | found={found}",
+            f"red_pixels={red_pixels} / {detector.minimum_red_pixels} | found={found}",
             flush=True,
         )
         if found:
