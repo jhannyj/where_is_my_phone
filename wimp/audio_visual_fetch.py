@@ -24,7 +24,7 @@ from pydrake.all import (
 )
 
 from wimp import scene, sim
-from wimp.grasping.antipodal import PAD_CENTER_Y, antipodal_grasps, sample_box_surface
+from wimp.grasping.antipodal import PAD_CENTER_Y, antipodal_grasps, sample_box_surface, pca_top_down_grasps
 from wimp.grasping.base_placement import APPROACH_TIME, choose_base
 from wimp.grasping.gripper_checker import GripperChecker
 from wimp.grasping.kinematics import diff_ik_line
@@ -47,6 +47,7 @@ from wimp.NBV_Selection import (
 PHONE_SIZE = (0.075, 0.15, 0.015)
 LIFT_HEIGHT = 0.15
 DT = 0.01
+SPAWN_DROP_CLEARANCE = 0.01  # 10 mm above surface to avoid initial penetration
 
 
 def audio_cell_likelihood(
@@ -207,7 +208,7 @@ def main():
         yaw = float(rng.uniform(-np.pi, np.pi))
         phone_pose = RigidTransform(
             RotationMatrix.MakeZRotation(yaw),
-            pick + np.array([0.0, 0.0, PHONE_SIZE[2] / 2.0]),
+            pick + np.array([0.0, 0.0, PHONE_SIZE[2] / 2.0 + SPAWN_DROP_CLEARANCE]),
         )
         print(
             f"Random phone ({args.surface}): pos={np.round(phone_pose.translation(), 3)}, "
@@ -363,9 +364,10 @@ def main():
         )
 
     t0 = time.time()
-    P_pts, N_pts = sample_box_surface(X_WO_est, PHONE_SIZE, 1500, rng)
-    raw_grasps = antipodal_grasps(P_pts, N_pts, rng)
-    print(f"[P2] Sampled {len(raw_grasps)} raw grasps in {time.time() - t0:.2f} s; filtering...", flush=True)
+    P_pts, _ = sample_box_surface(X_WO_est, PHONE_SIZE, 500, rng)  # replace with ZED cloud later
+    raw_grasps = pca_top_down_grasps(P_pts)
+    print(f"[P2] Generated {len(raw_grasps)} PCA top-down grasps in {time.time() - t0:.3f} s", flush=True)
+
 
     t0 = time.time()
     grasps = GripperChecker(X_WO_est).filter(raw_grasps)
@@ -476,6 +478,13 @@ def main():
 
     ctx = simulator.get_context()
     phone_log = logs["phone"].FindLog(ctx).data()
+    t_log = logs["phone"].FindLog(ctx).sample_times()
+    i_settle = int(np.searchsorted(t_log, 0.5))
+    i_drive = int(np.searchsorted(t_log, T_drive))
+    print("phone pos @ t=0.0s :", np.round(phone_log[4:7, 0], 3), "quat:", np.round(phone_log[0:4, 0], 3))
+    print("phone pos @ t=0.5s :", np.round(phone_log[4:7, i_settle], 3), "quat:", np.round(phone_log[0:4, i_settle], 3))
+    print("phone pos @ T_drive:", np.round(phone_log[4:7, i_drive], 3), "quat:", np.round(phone_log[0:4, i_drive], 3))
+
     z0, z1 = phone_log[6, 0], phone_log[6, -1]
     pc = plant.GetMyContextFromRoot(ctx)
     X_WG = plant.EvalBodyPoseInWorld(pc, plant.GetBodyByName("body"))

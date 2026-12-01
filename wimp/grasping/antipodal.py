@@ -118,3 +118,42 @@ def antipodal_grasps(
                 out.append(Grasp(RigidTransform(R, p_WG), float(width), score))
     out.sort(key=lambda g: -g.score)
     return out
+
+def pca_top_down_grasps(
+    points_W: np.ndarray,
+    tip_shifts=(0.006, 0.009, 0.003),
+) -> List[Grasp]:
+    """Use 2D PCA on a world-frame phone point cloud to align the gripper
+    closing axis across the skinny side with a straight top-down approach."""
+    pts = np.asarray(points_W, dtype=float)
+    center = pts.mean(axis=0)
+
+    # 2D PCA on (x, y) to find short (skinny) vs long axis
+    xy_centered = pts[:, :2] - center[:2]
+    cov = (xy_centered.T @ xy_centered) / max(len(pts) - 1, 1)
+    eigvals, eigvecs = np.linalg.eigh(cov)  # sorted ascending: [0] = skinny, [1] = long
+
+    short_xy = eigvecs[:, 0]
+    short_axis = np.array([short_xy[0], short_xy[1], 0.0])
+    short_axis /= np.linalg.norm(short_axis)
+
+    # Estimate grasp width along the skinny axis
+    proj = xy_centered @ short_xy
+    width = float(np.percentile(proj, 98) - np.percentile(proj, 2))
+    if width > MAX_GRASP_WIDTH:
+        return []
+
+    down = np.array([0.0, 0.0, -1.0])
+    out = []
+    # Try both +short_axis and -short_axis (180 deg wrist flip) for easier IK
+    for sign in (1.0, -1.0):
+        x_G = sign * short_axis
+        y_G = down
+        z_G = np.cross(x_G, y_G)
+        R = RotationMatrix(np.column_stack([x_G, y_G, z_G]))
+        for idx, e in enumerate(tip_shifts):
+            p_WG = center - (PAD_CENTER_Y + e) * y_G
+            # Higher score for preferred fingertip clearance
+            score = 2.0 - 0.05 * idx
+            out.append(Grasp(RigidTransform(R, p_WG), width, score))
+    return out
