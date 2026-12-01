@@ -135,8 +135,10 @@ Each demo keeps its own belief during search. Once the red-pixel threshold is
 reached, NBV stops and the detected red pixels with valid depth estimate a
 coarse world location for a reachable top-down wrist-camera view. The wrist
 camera's RGB-D cloud then estimates the phone's center and yaw before
-generating grasps. Audio guides the audio-visual search only; using it to
-guide close-up RGB-D capture is deferred.
+generating grasps. The audio-visual demo also takes one fresh microphone
+measurement after approaching the depth estimate and uses the updated
+location posterior to rank reachable wrist-camera views near that depth
+estimate. The visual-only baseline remains audio-free.
 The audio-visual demo additionally uses its existing synthetic audio
 measurements during search; the visual demo does not use audio. The modeled
 camera and renderer are simulation stand-ins, not live ZED hardware.

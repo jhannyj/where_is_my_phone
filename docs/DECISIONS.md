@@ -390,15 +390,46 @@ location (coordinate-wise median), then find a reachable base and arm
 configuration for one top-down wrist-camera observation 0.5 m above that
 location. Estimate phone center and yaw from the wrist-camera red depth cloud,
 then pass that estimate and cloud to existing grasp generation and
-base-placement code. Audio affects where the audio-visual method searches, but
-is not used for the post-detection handoff or wrist point cloud in this MVP.
-The modeled cameras and rendered RGB-D are simulation stand-ins.
+base-placement code. Audio is not used for the visual-only post-detection
+handoff. The modeled cameras and rendered RGB-D are simulation stand-ins.
 
 **Revisit if:** one view does not reliably expose enough of the red phone
 surface, point-cloud pose error prevents collision-free grasps, or inspection
 planning fails on useful phone poses. Then compare multi-view cloud fusion,
 audio-assisted close-up view selection, a different inspection height, or a
 more robust segmentation/pose estimator using camera-derived inputs.
+
+## D-018 Fresh audio for wrist-camera view selection ✅
+
+**Context:** after red-pixel RGB-D gives a coarse location, the audio-visual
+robot can move closer before taking its wrist-camera observation. A new
+microphone measurement at that closer pose could refine where the camera
+should look. The visual-only baseline must remain audio-free.
+
+| Option | Pros | Cons |
+|---|---|---|
+| Reuse only the depth-derived location for the wrist view | Minimal and directly tied to detected pixels | Does not use a closer audio measurement to correct depth localization error |
+| Fuse one fresh TDOA likelihood into the audio-visual search posterior, then point the camera at its global MAP cell | Reuses the existing location posterior and overhead-view planner | A noisy or echo-corrupted sample can move the camera far from the red-depth estimate |
+| Keep the depth estimate as the center of the close-up search and rank nearby reachable wrist-camera views by local posterior coverage | Audio can refine the camera aim without overriding the directly observed depth location | Limits audio's ability to correct a large depth-localization error; uses an approximate camera-footprint score |
+
+**Decision:** only in audio-visual mode, navigate with the arm stowed to a
+reachable base pose near the depth-derived location. Take one fresh TDOA
+measurement from the gripper-mounted microphone pose there, update the current
+audio-visual location posterior using the existing robust likelihood. Keep
+the camera aim within 0.15 m (in the horizontal plane) of the red-depth
+location, and rank candidate surface cells by posterior mass within a 0.25 m
+horizontal radius (an approximation of the top-down camera footprint),
+conditioning the score on surface cells within 0.40 m of the depth estimate.
+Try the three highest-ranked nearby targets with one nearest-base candidate
+each; if none is reachable, fall back to the original depth target. Keep
+visual-only unchanged. Audio ranks nearby camera views only; RGB-D alone
+supplies the point cloud and grasp geometry. No second update is made from
+that close-up camera view in this iteration.
+
+**Revisit if:** one fresh measurement does not improve the chance that the
+wrist camera sees the phone, or the local posterior-coverage score does not
+select useful reachable views. Compare depth-only and fresh-audio local-view
+ranking, then consider a richer view-utility model.
 
 ---
 
@@ -432,10 +463,10 @@ an experiment, we should test alternatives when we hit real problems:
   grasp, and lift rates across phone positions and yaw angles. Compare the
   current single top-down view with multi-view fusion if sparse or biased
   point clouds are a limiting factor.
-- **E-10 Audio-assisted close-up RGB-D (D-017):** after the current
-  depth-directed handoff is validated, test whether audio evidence can help
-  position or select close-up wrist-camera observations and improve the phone
-  point cloud.
+- **E-10 Audio-assisted close-up RGB-D (D-018):** compare depth-only and
+  fresh-audio local-view ranking for camera visibility, grasp success, and
+  lift success. If the bounded local search does not help, test a richer
+  reachable-view utility model.
 - **E-9 Blur-based smoke proxies:** compare no blur, depth blur, color blur,
   and both-channel blur at three blur strengths with the same kernel size.
   Run 50 seeded trials per visual/audio-visual and smoke condition; report

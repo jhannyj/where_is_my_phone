@@ -33,7 +33,11 @@ from wimp.perception.zed_detector import (
     RED_PIXEL_THRESHOLD_RANGE,
     VirtualZedRedPixelDetector,
 )
-from wimp.perception.inspection import find_inspection_plan
+from wimp.perception.inspection import (
+    find_approach_plan,
+    find_inspection_plan,
+    rank_local_view_targets,
+)
 from wimp.perception.wrist_camera import (
     WristRgbdCamera,
     estimate_phone_pose_from_top_surface,
@@ -348,11 +352,67 @@ def main():
         flush=True,
     )
 
-    inspection = find_inspection_plan(
+    approach = find_approach_plan(
         ps, planner, q_base, approach_target, seed=args.seed
     )
+    if approach is None:
+        raise SystemExit("No reachable base pose found near the depth estimate.")
+    approach_drive_time = approach.base_plan.trajectory.end_time()
+    base_trajs.append(approach.base_plan.trajectory)
+    full_path.extend(approach.base_plan.path[1:])
+    q_base = approach.q_base
+
+    # Take one fresh TDOA measurement from the closer, post-approach mic pose.
+    X_WM = ps.gripper_pose(ps.full_q(q_base=q_base, q_arm=q_arm_stow))
+    fresh_tdoa = audio_env.listen(X_WM)
+    fresh_likelihood = audio_cell_likelihood(cells, X_WM, fresh_tdoa)
+    b = apply_audio_likelihood(b, fresh_likelihood)
+    belief_history.append((args.steps, b.copy()))
+    posterior_map, posterior_map_mass = cells[int(np.argmax(b))], float(np.max(b))
+    print(
+        f"[P2] Fresh audio at mic pose={np.round(X_WM.translation(), 3)}; "
+        f"unconstrained posterior MAP={np.round(posterior_map, 3)} "
+        f"(mass={posterior_map_mass:.3f}); ranking views near depth estimate",
+        flush=True,
+    )
+
+    ranked_views = rank_local_view_targets(cells, b, approach_target)
+    inspection = None
+    selected_view_score = 0.0
+    for rank, (target, score) in enumerate(ranked_views[:3]):
+        print(
+            f"[P2] Trying nearby audio-ranked view {rank + 1}/"
+            f"{min(3, len(ranked_views))}: {np.round(target, 3)} "
+            f"(posterior coverage={score:.3f})",
+            flush=True,
+        )
+        inspection = find_inspection_plan(
+            ps,
+            planner,
+            q_base,
+            target,
+            seed=args.seed + rank,
+            max_base_candidates=1,
+        )
+        if inspection is not None:
+            selected_view_score = score
+            break
     if inspection is None:
-        raise SystemExit("No reachable top-down wrist-camera inspection pose found.")
+        print(
+            "[P2] No audio-ranked nearby view was reachable; trying the "
+            "original depth target.",
+            flush=True,
+        )
+        inspection = find_inspection_plan(
+            ps, planner, q_base, approach_target, seed=args.seed
+        )
+    if inspection is None:
+        raise SystemExit("No reachable top-down wrist-camera view found.")
+    print(
+        f"[P2] Selected local view={np.round(inspection.target, 3)} "
+        f"(posterior coverage={selected_view_score:.3f})",
+        flush=True,
+    )
     inspection_drive_time = inspection.base_plan.trajectory.end_time()
     base_trajs.append(inspection.base_plan.trajectory)
     full_path.extend(inspection.base_plan.path[1:])
@@ -465,11 +525,14 @@ def main():
     T_close, T_settle = 1.5, 1.5
 
     arm_traj = sim.concat([
-        sim.hold(q_arm_stow, inspection_drive_time),
+        sim.hold(q_arm_stow, approach_drive_time + inspection_drive_time),
         arm_to_inspection,
         sim.hold(inspection.q_arm, T_inspection_hold),
         arm_to_stow,
-        sim.hold(q_arm_stow, T_drive - inspection_drive_time),
+        sim.hold(
+            q_arm_stow,
+            T_drive - approach_drive_time - inspection_drive_time,
+        ),
         arm_to_pre,
         sim.smooth_samples(grasp_plan.approach, DT),
         sim.hold(q_at_grasp, T_close),
