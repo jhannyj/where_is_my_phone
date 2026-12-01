@@ -4,12 +4,14 @@ Audio-guided search and grasping with a mobile manipulator (KUKA iiwa 14 on a
 skid-steer mobile base, WSG 50 gripper, wrist RGB-D camera) under visual
 occlusion, simulated in Drake. 6.4210 final project, Team 2.1.
 
-**Current status:** the robot can drive to the phone, grasp it and lift it,
-with the phone's pose known (16/16 random poses on the coffee table).
-Visual and audio-visual search now check rendered RGB frames for red pixels
-using a base-mounted virtual camera; grasp pose estimation still uses
-privileged phone pose information, and depth-based mapping and smoke effects
-remain to be integrated. Every robotics design choice and its reasoning is in
+**Current status:** the known-pose fetch demo drives to the phone, grasps it
+and lifts it (16/16 random poses on the coffee table). The visual and
+audio-visual fetch demos use rendered red-pixel detection for search and a
+modeled wrist RGB-D observation to estimate grasp geometry. Visual search
+remains visual-only; audio-visual search uses its fused location belief.
+These new search-to-grasp paths are experimental and are still being
+validated. Gaussian-blur smoke proxies and the controlled trial runner remain
+future work. Every robotics design choice and its reasoning is in
 [`docs/DECISIONS.md`](docs/DECISIONS.md).
 
 ---
@@ -121,6 +123,23 @@ replay saved to .../outputs/fetch_phone.html
 Valid `--phone` positions lie on the coffee table: x in [2.55, 3.05],
 y in [-0.55, 0.55] (the table top spans x 2.5–3.1, y −0.6–0.6, z = 0.45).
 `--seed N` changes the random sampling in the planners.
+
+### Search and fetch using camera-derived grasp geometry
+
+```sh
+python -m wimp.visual_fetch --steps 30
+python -m wimp.audio_visual_fetch --steps 15
+```
+
+Each demo keeps its own belief during search. Once the red-pixel threshold is
+reached, NBV stops and the detected red pixels with valid depth estimate a
+coarse world location for a reachable top-down wrist-camera view. The wrist
+camera's RGB-D cloud then estimates the phone's center and yaw before
+generating grasps. Audio guides the audio-visual search only; using it to
+guide close-up RGB-D capture is deferred.
+The audio-visual demo additionally uses its existing synthetic audio
+measurements during search; the visual demo does not use audio. The modeled
+camera and renderer are simulation stand-ins, not live ZED hardware.
 
 ### Drive to a goal (base navigation only)
 

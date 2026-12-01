@@ -369,6 +369,39 @@ alternatives and calibrate the threshold using rendered examples.
 
 ---
 
+## D-017 RGB-D handoff and wrist-camera grasp estimation ✅
+
+**Context:** NBV and audio-visual search estimate phone location, but not its
+full pose. Grasp planning must not recover yaw or position from the simulated
+phone pose. Visual-only and audio-visual search need the same camera-based
+handoff and grasp-perception path without sharing their search evidence.
+
+| Option | Pros | Cons |
+|---|---|---|
+| Continue generating grasp points from the known phone pose | Simple and robust | Privileged information; does not test camera-based grasping |
+| Use the NBV/audio-visual posterior directly to generate full grasp poses | Avoids another camera step | The posterior is over locations and does not contain phone yaw or grasp geometry |
+| Use the red region's valid depth at the detection view for a coarse location, then use wrist RGB-D for grasp geometry | Directly uses the detected pixels and depth; independent of search-belief error at handoff | Requires enough red pixels with valid depth and a reachable wrist-camera view |
+
+**Decision:** keep visual and audio-visual beliefs separate during search.
+When the rendered red-pixel count reaches its threshold, stop NBV and do not
+update the belief from that positive count. Use the detected red pixels with
+valid depth from that same search-camera view to estimate a coarse world-frame
+location (coordinate-wise median), then find a reachable base and arm
+configuration for one top-down wrist-camera observation 0.5 m above that
+location. Estimate phone center and yaw from the wrist-camera red depth cloud,
+then pass that estimate and cloud to existing grasp generation and
+base-placement code. Audio affects where the audio-visual method searches, but
+is not used for the post-detection handoff or wrist point cloud in this MVP.
+The modeled cameras and rendered RGB-D are simulation stand-ins.
+
+**Revisit if:** one view does not reliably expose enough of the red phone
+surface, point-cloud pose error prevents collision-free grasps, or inspection
+planning fails on useful phone poses. Then compare multi-view cloud fusion,
+audio-assisted close-up view selection, a different inspection height, or a
+more robust segmentation/pose estimator using camera-derived inputs.
+
+---
+
 ## Planned experiments (to revisit once real challenges show up)
 
 These choices were made to make progress. Jhanny noted that, since this is
@@ -395,6 +428,18 @@ an experiment, we should test alternatives when we hit real problems:
   timing (e.g. TOPP-RA) that turns while driving where it is safe; a smarter
   parking spot that shortens the drive. Total drive time feeds the
   time-to-grasp metric, so this matters for the comparison.
+- **E-8 RGB-D grasp robustness (D-017):** measure detection, pose-estimation,
+  grasp, and lift rates across phone positions and yaw angles. Compare the
+  current single top-down view with multi-view fusion if sparse or biased
+  point clouds are a limiting factor.
+- **E-10 Audio-assisted close-up RGB-D (D-017):** after the current
+  depth-directed handoff is validated, test whether audio evidence can help
+  position or select close-up wrist-camera observations and improve the phone
+  point cloud.
+- **E-9 Blur-based smoke proxies:** compare no blur, depth blur, color blur,
+  and both-channel blur at three blur strengths with the same kernel size.
+  Run 50 seeded trials per visual/audio-visual and smoke condition; report
+  success rate, time-to-grasp, viewpoints, and explored fraction.
 - **E-5 Base planner on the unknown map** (OPEN-1): A* on the 2D projected
   voxel map vs. RRT-Connect against the voxel map.
 

@@ -2,7 +2,8 @@
 1. Visual-only (NBV camera) belief updates over surface cells, sweeping room grids
    nearest-first with no audio cues.
 2. CarBasePlanner drives continuously between selected next-best viewpoints.
-3. Once visually detected, approach, park, grasp (2D PCA top-down), and lift 15 cm.
+3. After the red-pixel threshold, use search-view depth to approach, then
+   wrist RGB-D to estimate the grasp and lift 15 cm.
 
     python -m wimp.visual_fetch --wait
     python -m wimp.visual_fetch --random-phone --wait
@@ -26,7 +27,7 @@ from pydrake.all import (
 )
 
 from wimp import scene, sim
-from wimp.grasping.antipodal import PAD_CENTER_Y, pca_top_down_grasps, sample_box_surface
+from wimp.grasping.antipodal import PAD_CENTER_Y, pca_top_down_grasps
 from wimp.grasping.base_placement import APPROACH_TIME, choose_base
 from wimp.grasping.gripper_checker import GripperChecker
 from wimp.grasping.kinematics import diff_ik_line
@@ -37,6 +38,11 @@ from wimp.planning.planning_scene import PlanningScene
 from wimp.perception.zed_detector import (
     RED_PIXEL_THRESHOLD_RANGE,
     VirtualZedRedPixelDetector,
+)
+from wimp.perception.inspection import find_inspection_plan
+from wimp.perception.wrist_camera import (
+    WristRgbdCamera,
+    estimate_phone_pose_from_top_surface,
 )
 from wimp.NBV_Selection import (
     make_cells,
@@ -142,10 +148,6 @@ def main():
                     help="spawn the phone at a random surface pose")
     ap.add_argument("--surface", choices=("any", "floor", "furniture"), default="any",
                     help="restrict --random-phone to floor, furniture, or any surface")
-    ap.add_argument("--cam-noise-mm", type=float, default=0.0,
-                    help="simulated RGB-D pose translation std in mm")
-    ap.add_argument("--cam-yaw-deg", type=float, default=0.0,
-                    help="simulated RGB-D yaw std in degrees")
     ap.add_argument("--html", default=os.path.join(scene.REPO_ROOT, "outputs", "visual_fetch.html"))
     ap.add_argument("--wait", action="store_true")
     args = ap.parse_args()
@@ -198,7 +200,6 @@ def main():
     else:
         phone_pose = None
 
-    true_phone_pose = phone_pose if phone_pose is not None else PlanningScene().phone_pose()
     detector = VirtualZedRedPixelDetector(phone_pose=phone_pose, seed=args.seed)
     print(
         f"Virtual ZED red-pixel threshold: {detector.minimum_red_pixels} "
@@ -293,7 +294,10 @@ def main():
             flush=True,
         )
         if found:
-            print("Phone detected visually! Handing off to grasp planner.", flush=True)
+            print(
+                "Red-pixel threshold reached; stopping NBV and using detection-view depth.",
+                flush=True,
+            )
             break
 
         # Pure visual Bayesian miss update
@@ -308,57 +312,77 @@ def main():
     if not found:
         raise SystemExit("Visual search did not detect the phone within max steps.")
 
-    # --- Phase 2: Visual Pose Estimate + PCA Top-Down Grasp -----------------
-    print("\n=== Phase 2: Grasp Planning ===", flush=True)
+    # --- Phase 2: RGB-D-directed approach and wrist-camera grasp estimate ---
+    print("\n=== Phase 2: RGB-D-directed wrist-camera inspection ===", flush=True)
     t_p2 = time.time()
 
-    pos_noise = rng.normal(0.0, args.cam_noise_mm * 1e-3, size=3)
-    yaw_noise = np.deg2rad(rng.normal(0.0, args.cam_yaw_deg))
-    X_WO_est = RigidTransform(
-        RotationMatrix.MakeZRotation(yaw_noise) @ true_phone_pose.rotation(),
-        true_phone_pose.translation() + pos_noise,
+    search_points_W, _ = detector.red_points_world(q_base, q_arm_stow)
+    if len(search_points_W) < 20:
+        raise SystemExit(
+            f"Search-view RGB-D found only {len(search_points_W)} red depth points; "
+            "cannot estimate an approach location."
+        )
+    approach_target = np.median(search_points_W, axis=0)
+    print(
+        f"[P2] Search-view RGB-D: {len(search_points_W)} red depth points; "
+        f"approach location={np.round(approach_target, 3)}",
+        flush=True,
     )
 
-    # Snap z to the nearest 3D static surface cell
-    est_p = X_WO_est.translation().copy()
-    nearest_idx = int(np.argmin(np.linalg.norm(cells - est_p, axis=1)))
-    est_p[2] = cells[nearest_idx, 2] + PHONE_SIZE[2] / 2.0
-    X_WO_est = RigidTransform(X_WO_est.rotation(), est_p)
-    print(f"[P2] Estimated phone pos: {np.round(X_WO_est.translation(), 3)}", flush=True)
+    inspection = find_inspection_plan(
+        ps, planner, q_base, approach_target, seed=args.seed
+    )
+    if inspection is None:
+        raise SystemExit("No reachable top-down wrist-camera inspection pose found.")
+    inspection_drive_time = inspection.base_plan.trajectory.end_time()
+    base_trajs.append(inspection.base_plan.trajectory)
+    full_path.extend(inspection.base_plan.path[1:])
+    q_base = inspection.q_base
+    print(
+        f"[P2] RGB-D-directed inspection target={np.round(inspection.target, 3)} "
+        f"base={np.round(q_base, 3)}",
+        flush=True,
+    )
 
-    # Approach within ~1.3 m before running choose_base so parking RRT is short & fast
-    phone_xy = X_WO_est.translation()[:2]
-    for approach_step in range(4):
-        dist_to_phone = float(np.linalg.norm(q_base[:2] - phone_xy))
-        if dist_to_phone <= 1.3:
-            break
-        dir_to_phone = (phone_xy - q_base[:2]) / dist_to_phone
-        standoff_xy = phone_xy - 1.1 * dir_to_phone
-        yaw = float(np.arctan2(dir_to_phone[1], dir_to_phone[0]))
-        approach_plan = step_toward(
-            ps, planner, q_base, np.array([standoff_xy[0], standoff_xy[1], yaw]), rng, step_dist=1.5
+    wrist_camera = WristRgbdCamera(phone_pose=phone_pose)
+    points_W, _ = wrist_camera.red_points_world(
+        inspection.q_base, inspection.q_arm
+    )
+    if len(points_W) < 20:
+        raise SystemExit(
+            f"Wrist RGB-D found only {len(points_W)} red depth points; "
+            "cannot estimate a grasp pose."
         )
-        if approach_plan is None:
-            break
-        base_trajs.append(approach_plan.trajectory)
-        full_path.extend(approach_plan.path[1:])
-        q_base = approach_plan.trajectory.value(approach_plan.trajectory.end_time()).ravel()
-        print(
-            f"[P2] Approach step {approach_step}: pose={np.round(q_base, 2)} | "
-            f"dist={np.linalg.norm(q_base[:2] - phone_xy):.2f} m",
-            flush=True,
-        )
+    X_WO_est = estimate_phone_pose_from_top_surface(
+        points_W, PHONE_SIZE[2]
+    )
+    print(
+        f"[P2] Wrist RGB-D: {len(points_W)} red depth points; "
+        f"estimated phone pose={np.round(X_WO_est.translation(), 3)}",
+        flush=True,
+    )
 
     t0 = time.time()
-    P_pts, _ = sample_box_surface(X_WO_est, PHONE_SIZE, 500, rng)
-    raw_grasps = pca_top_down_grasps(P_pts)
-    print(f"[P2] Generated {len(raw_grasps)} PCA top-down grasps in {time.time() - t0:.3f} s", flush=True)
+    raw_grasps = pca_top_down_grasps(points_W)
+    print(
+        f"[P2] Generated {len(raw_grasps)} PCA top-down grasps "
+        f"in {time.time() - t0:.3f} s",
+        flush=True,
+    )
 
     t0 = time.time()
     grasps = GripperChecker(X_WO_est).filter(raw_grasps)
     if not grasps:
         raise SystemExit("No collision-free grasps found.")
     print(f"[P2] {len(grasps)} collision-free grasps ({time.time() - t0:.2f} s)", flush=True)
+
+    scan_to_stow = plan_arm_path(
+        ps, q_base, inspection.q_arm, q_arm_stow, seed=args.seed
+    )
+    if scan_to_stow is None:
+        raise SystemExit("Arm path planning failed from inspection posture to stow.")
+    arm_to_inspection = time_arm_path(inspection.arm_path)
+    arm_to_stow = time_arm_path(scan_to_stow)
 
     park_plans = {}
     reach_calls = [0]
@@ -417,10 +441,15 @@ def main():
     # --- Phase 3: Assemble Full Timeline & Simulate -------------------------
     drive_traj = sim.concat(base_trajs)
     T_drive = drive_traj.end_time()
+    T_inspection_hold = 0.5
     T_close, T_settle = 1.5, 1.5
 
     arm_traj = sim.concat([
-        sim.hold(q_arm_stow, T_drive),
+        sim.hold(q_arm_stow, inspection_drive_time),
+        arm_to_inspection,
+        sim.hold(inspection.q_arm, T_inspection_hold),
+        arm_to_stow,
+        sim.hold(q_arm_stow, T_drive - inspection_drive_time),
         arm_to_pre,
         sim.smooth_samples(grasp_plan.approach, DT),
         sim.hold(q_at_grasp, T_close),
@@ -432,7 +461,10 @@ def main():
     q_base_end = drive_traj.value(T_drive).ravel()
     base_traj = sim.concat([drive_traj, sim.hold(q_base_end, T_end - T_drive)])
 
-    t_close = T_drive + arm_to_pre.end_time() + APPROACH_TIME
+    t_close = (
+        T_drive + arm_to_inspection.end_time() + T_inspection_hold
+        + arm_to_stow.end_time() + arm_to_pre.end_time() + APPROACH_TIME
+    )
     gripper_traj = sim.concat([
         sim.hold(sim.GRIPPER_OPEN, t_close),
         sim.ramp(sim.GRIPPER_OPEN, sim.GRIPPER_CLOSED, 1.0),

@@ -1,4 +1,4 @@
-"""Red-phone detection from a rendered virtual-camera RGB frame."""
+"""Red-phone detection and depth localization from a rendered virtual camera."""
 
 import numpy as np
 from pydrake.all import (
@@ -87,10 +87,10 @@ class VirtualZedRedPixelDetector:
             "zed_renderer", MakeRenderEngineVtk(RenderEngineVtkParams())
         )
 
-        info = CameraInfo(width=IMG_W, height=IMG_H, fov_y=FOV_Y)
+        self.info = CameraInfo(width=IMG_W, height=IMG_H, fov_y=FOV_Y)
         core = RenderCameraCore(
             "zed_renderer",
-            info,
+            self.info,
             ClippingRange(0.1, CAMERA_MAX_RANGE + 1.0),
             RigidTransform(),
         )
@@ -120,6 +120,8 @@ class VirtualZedRedPixelDetector:
         X_ChassisCamera = (
             X_WChassis.inverse() @ X_WBase @ X_BaseCamera
         )
+        self.base_body = base_body
+        self.X_ChassisCamera = X_ChassisCamera
         self.camera = builder.AddSystem(
             RgbdSensor(
                 plant.GetBodyFrameIdOrThrow(base_body.index()),
@@ -143,13 +145,65 @@ class VirtualZedRedPixelDetector:
 
     def count_red_pixels(self, q_base: np.ndarray, q_arm: np.ndarray) -> int:
         """Set the robot pose, render one RGB frame, and count masked red pixels."""
+        image, _, _ = self._capture(q_base, q_arm, include_depth=False)
+        return count_red_pixels(np.asarray(image.data))
+
+    def red_points_world(
+        self, q_base: np.ndarray, q_arm: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return red pixels with valid depth as world-frame points and their mask."""
+        color, depth, X_WCamera = self._capture(
+            q_base, q_arm, include_depth=True
+        )
+        color = np.asarray(color.data)
+        depth = np.asarray(depth.data)
+        if depth.ndim == 3 and depth.shape[2] == 1:
+            depth = depth[:, :, 0]
+        if color.shape[:2] != depth.shape:
+            raise RuntimeError(
+                f"RGB/depth shape mismatch: {color.shape[:2]} vs {depth.shape}"
+            )
+
+        mask = red_mask(color, RED_MIN_INTENSITY, RED_DOMINANCE_RATIO)
+        mask &= np.isfinite(depth) & (depth > 0.1) & (depth < CAMERA_MAX_RANGE)
+        v, u = np.nonzero(mask)
+        if len(u) == 0:
+            return np.empty((0, 3)), mask
+
+        z = depth[v, u]
+        x = (u - self.info.center_x()) * z / self.info.focal_x()
+        y = (v - self.info.center_y()) * z / self.info.focal_y()
+        points_camera = np.column_stack((x, y, z))
+        points_world = (
+            X_WCamera.rotation().multiply(points_camera.T).T
+            + X_WCamera.translation()
+        )
+        return points_world, mask
+
+    def _capture(
+        self,
+        q_base: np.ndarray,
+        q_arm: np.ndarray,
+        include_depth: bool,
+    ):
         q = self.q_template.copy()
         q[self.robot_indices.base_q] = q_base
         q[self.robot_indices.arm_q] = q_arm
         self.plant.SetPositions(self.plant_context, q)
 
-        image = self.camera.color_image_output_port().Eval(self.camera_context)
-        return count_red_pixels(np.asarray(image.data))
+        color = self.camera.color_image_output_port().Eval(self.camera_context)
+        depth = (
+            self.camera.depth_image_32F_output_port().Eval(self.camera_context)
+            if include_depth
+            else None
+        )
+        X_WChassis = self.plant.CalcRelativeTransform(
+            self.plant_context,
+            self.plant.world_frame(),
+            self.base_body.body_frame(),
+        )
+        X_WCamera = X_WChassis @ self.X_ChassisCamera
+        return color, depth, X_WCamera
 
     def detects_phone(self, q_base: np.ndarray, q_arm: np.ndarray) -> tuple[bool, int]:
         """Return whether this frame passes the run's threshold and its red count."""
