@@ -56,5 +56,11 @@ class GripperChecker:
         self.plant.SetFreeBodyPose(self.context, self.body, X_WG)
         return bool(self.checker.CheckConfigCollisionFree(self.plant.GetPositions(self.context)))
 
-    def filter(self, grasps, standoff=0.10):
-        return [g for g in grasps if self.is_free(g.X_WG) and self.is_free(g.pregrasp(standoff))]
+    def filter(self, grasps, standoff=0.10, max_keep=60):
+        out = []
+        for g in grasps:
+            if self.is_free(g.X_WG) and self.is_free(g.pregrasp(standoff)):
+                out.append(g)
+                if len(out) >= max_keep:
+                    break
+        return out

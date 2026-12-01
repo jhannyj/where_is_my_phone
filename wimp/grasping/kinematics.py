@@ -41,9 +41,9 @@ def solve_arm_ik(
     q_base,
     X_WG: RigidTransform,
     q_seed,
-    pos_tol: float = 0.0005,
-    ang_tol: float = 0.005,
-    restarts: int = 3,
+    pos_tol: float = 0.003,   # 3 mm (was 0.5 mm)
+    ang_tol: float = 0.03,    # ~1.7 deg (was 0.28 deg)
+    restarts: int = 1,        # 1 try is usually enough when warm-started (was 3)
     rng=None,
 ) -> Optional[np.ndarray]:
     plant = ps.plant

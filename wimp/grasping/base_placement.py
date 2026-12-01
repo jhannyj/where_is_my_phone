@@ -52,7 +52,7 @@ class GraspPlan:
 # the band stays a safe necessary condition. Grasps outside the band are
 # skipped without an IK solve.
 REACH_MIN, REACH_MAX = 0.15, 1.10
-MAX_GRASPS_PER_BASE = 3
+MAX_GRASPS_PER_BASE = 2
 
 
 def shoulder_position(ps: PlanningScene, q_base) -> np.ndarray:
@@ -63,27 +63,29 @@ def shoulder_position(ps: PlanningScene, q_base) -> np.ndarray:
 
 def plan_grasp_from_base(ps: PlanningScene, q_base, grasps: Sequence[Grasp],
                          max_grasps: int = MAX_GRASPS_PER_BASE) -> Optional[GraspPlan]:
-    """Try the best `max_grasps` grasps that pass the reach-band prefilter."""
     p_sh = shoulder_position(ps, q_base)
     in_band = [g for g in grasps
                if REACH_MIN <= np.linalg.norm(g.X_WG.translation() - p_sh) <= REACH_MAX
                and np.linalg.norm(g.pregrasp(PREGRASP_STANDOFF).translation() - p_sh) <= REACH_MAX]
     q_stow = ps.arm_stow()
-    for g in in_band[:max_grasps]:
-        q_pre = solve_arm_ik(ps, q_base, g.pregrasp(PREGRASP_STANDOFF), q_stow)
+    # Step by 3 to skip near-duplicate tip_shifts of the same contact pair
+    for g in in_band[::3][:max_grasps]:
+        q_pre = solve_arm_ik(ps, q_base, g.pregrasp(PREGRASP_STANDOFF), q_stow, restarts=2)
         if q_pre is None or not ps.is_free(ps.full_q(q_base, q_pre)):
             continue
-        q_g = solve_arm_ik(ps, q_base, g.X_WG, q_pre)
+        q_g = solve_arm_ik(ps, q_base, g.X_WG, q_pre, restarts=1)
         if q_g is None or not ps.is_free(ps.full_q(q_base, q_g)):
             continue
-        approach = diff_ik_line(ps, q_base, q_pre, g.X_WG, APPROACH_TIME)
-        if not ps.all_free(ps.full_q(q_base, q) for q in approach[::5]):
+        # Fast coarse check (40 steps instead of 200)
+        approach_coarse = diff_ik_line(ps, q_base, q_pre, g.X_WG, APPROACH_TIME, dt=0.05)
+        if not ps.all_free(ps.full_q(q_base, q) for q in approach_coarse):
             continue
+        # Only compute the smooth 10 ms trajectory once we have a winner
+        approach = diff_ik_line(ps, q_base, q_pre, g.X_WG, APPROACH_TIME, dt=0.01)
         return GraspPlan(np.asarray(q_base, float), g, q_pre, q_g, approach)
     return None
 
-
-def candidate_bases(target_xy, radii=(0.6, 0.7, 0.8, 0.9), num_angles=24,
+def candidate_bases(target_xy, radii=(0.65, 0.80), num_angles=16,
                     yaw_offsets=(0.0, np.pi / 2, -np.pi / 2)) -> List[np.ndarray]:
     """Ring of base poses around the target. yaw offset 0 = chassis front
     (+x) facing the target; +-90 deg = target off to the side."""
@@ -104,7 +106,7 @@ def choose_base(
     is_base_free,
     is_base_reachable=lambda b: True,
     good_enough: float = 1.0,
-    max_evaluated: int = 40,
+    max_evaluated: int = 15, # WAS 40
 ):
     """Return (best GraspPlan for the mean particle, reach score, stats).
 
@@ -122,6 +124,7 @@ def choose_base(
     best, best_score, evaluated = None, -1.0, 0
     for b in cands[:max_evaluated]:
         evaluated += 1
+        print(f"  [choose_base] eval {evaluated}/{min(len(cands), max_evaluated)} at {np.round(b, 2)}", flush=True)
         plans = [plan_grasp_from_base(ps, b, g) for g in grasps_per_particle]
         score = float(np.mean([p is not None for p in plans]))
         # Candidates are sorted by travel distance, so a farther base must

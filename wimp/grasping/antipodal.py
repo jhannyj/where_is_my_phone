@@ -72,7 +72,7 @@ def antipodal_grasps(
     points: np.ndarray,
     normals: np.ndarray,
     rng,
-    num_seeds: int = 300,
+    num_seeds: int = 100, # was 300
     line_radius: float = 0.004,
     cone_angle_deg: float = 15.0,
     num_angles: int = 8,
