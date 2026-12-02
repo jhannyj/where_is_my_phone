@@ -9,10 +9,10 @@ and lifts it (16/16 random poses on the coffee table). The visual and
 audio-visual fetch demos use rendered red-pixel detection for search and a
 modeled wrist RGB-D observation to estimate grasp geometry. Visual search
 remains visual-only; audio-visual search uses its fused location belief.
-These new search-to-grasp paths are experimental and are still being
-validated. Gaussian-blur smoke proxies and the controlled trial runner remain
-future work. Every robotics design choice and its reasoning is in
-[`docs/DECISIONS.md`](docs/DECISIONS.md).
+These search-to-grasp paths are experimental and are still being
+validated. Gaussian-blur smoke proxies and a paired-trial runner are
+implemented as experimental tools. Every robotics design choice and its
+reasoning is in [`docs/DECISIONS.md`](docs/DECISIONS.md).
 
 ---
 
@@ -142,6 +142,50 @@ estimate. The visual-only baseline remains audio-free.
 The audio-visual demo additionally uses its existing synthetic audio
 measurements during search; the visual demo does not use audio. The modeled
 camera and renderer are simulation stand-ins, not live ZED hardware.
+
+### Blur-proxy controlled comparison
+
+The `wimp.adding_noise` experiment applies a spatial Gaussian blur to the
+rendered virtual ZED RGB frame, depth frame, or both. This is an image-space
+proxy for smoke, not a physical smoke or scattering simulation. The same blur
+configuration is applied to the search camera and wrist camera. Invalid depth
+pixels remain invalid; valid depth is blurred without spreading invalid values.
+
+Run the full paired experiment inside Docker:
+
+```sh
+./docker_run.sh python -m wimp.adding_noise.run_trials
+```
+
+By default this runs **50 paired trials** for visual-only and audio-visual
+search on a shared set of coffee-table phone poses. It compares a clear
+baseline plus color-only, depth-only, and combined blur at sigma values
+`0.5`, `1.0`, and `1.5` pixels, all with the same `5 x 5` kernel. That is
+1,000 fetch runs in total. Results are saved incrementally under a
+timestamped `outputs/adding_noise/` folder:
+
+- `trials.csv`: one row per method, condition, and trial, including detection,
+  grasp/lift success, simulated time-to-grasp, viewpoint count, and wall time.
+- `summary.csv`: per-condition detection and success rates, plus mean
+  simulated time-to-grasp over successful trials.
+- `logs/`: full output from each run, including failure diagnostics.
+
+Use `--dry-run` to list the planned conditions without running them. The
+channel modes, sigma levels, kernel size, trial count, methods, search-step
+limit, and per-run timeout are configurable. A timeout is recorded as a
+non-successful trial, so inspect its log before interpreting condition
+success rates:
+
+```sh
+./docker_run.sh python -m wimp.adding_noise.run_trials \
+  --trials 50 --modes color depth both --sigmas 0.5 1.0 1.5 \
+  --kernel-size 5 --steps 30
+```
+
+The default experiment is intentionally substantial: use `--trials 1` or
+select one method/mode to smoke-test a configuration before starting all
+1,000 runs. The same seed and phone pose are reused across methods and blur
+conditions for each trial index, enabling paired comparisons.
 
 ### Drive to a goal (base navigation only)
 

@@ -467,10 +467,11 @@ an experiment, we should test alternatives when we hit real problems:
   fresh-audio local-view ranking for camera visibility, grasp success, and
   lift success. If the bounded local search does not help, test a richer
   reachable-view utility model.
-- **E-9 Blur-based smoke proxies:** compare no blur, depth blur, color blur,
-  and both-channel blur at three blur strengths with the same kernel size.
-  Run 50 seeded trials per visual/audio-visual and smoke condition; report
-  success rate, time-to-grasp, viewpoints, and explored fraction.
+- **E-9 Blur-based smoke proxies:** implemented in
+  `wimp/adding_noise/run_trials.py`. Compare the clear baseline with depth,
+  color, and both-channel blur at three sigma levels with one kernel size.
+  The runner defaults to 50 paired trials per visual/audio-visual condition;
+  report detection and grasp success, time-to-grasp, and viewpoints.
 - **E-5 Base planner on the unknown map** (OPEN-1): A* on the 2D projected
   voxel map vs. RRT-Connect against the voxel map.
 

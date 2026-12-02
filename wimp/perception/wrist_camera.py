@@ -19,6 +19,7 @@ from pydrake.all import (
 )
 
 from wimp import scene
+from wimp.adding_noise.blur import RgbdBlurConfig, blur_color, blur_depth
 from wimp.NBV_Selection import FAR, FOV_Y, IMG_H, IMG_W, red_mask
 from wimp.perception.zed_detector import (
     RED_DOMINANCE_RATIO,
@@ -30,7 +31,12 @@ from wimp.perception.zed_detector import (
 class WristRgbdCamera:
     """Render color/depth from the camera body modeled on the wrist."""
 
-    def __init__(self, phone_pose=None):
+    def __init__(
+        self,
+        phone_pose=None,
+        blur: RgbdBlurConfig = RgbdBlurConfig(),
+    ):
+        self.blur = blur
         builder = DiagramBuilder()
         plant, scene_graph = AddMultibodyPlantSceneGraph(builder, time_step=1e-3)
         parser = Parser(plant)
@@ -94,11 +100,9 @@ class WristRgbdCamera:
             self.camera_body.body_frame(),
         )
         X_WCamera = X_WBody @ X_OPTICAL_FROM_CAMERA
-        return (
-            np.asarray(color_image.data),
-            np.asarray(depth_image.data),
-            X_WCamera,
-        )
+        color = blur_color(np.asarray(color_image.data), self.blur)
+        depth = blur_depth(np.asarray(depth_image.data), self.blur)
+        return color, depth, X_WCamera
 
     def red_points_world(
         self, q_base: np.ndarray, q_arm: np.ndarray

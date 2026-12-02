@@ -1,5 +1,6 @@
 import numpy as np
 
+from wimp.adding_noise.blur import RgbdBlurConfig
 from wimp.perception.zed_detector import (
     RED_PIXEL_THRESHOLD_RANGE,
     VirtualZedRedPixelDetector,
@@ -36,7 +37,11 @@ def test_detection_threshold_accepts_a_code_configured_range():
 
 def test_virtual_camera_detects_phone_from_rendered_rgb_frame():
     phone_pose = phone_on_table(2.7, 0.2, 135)
-    detector = VirtualZedRedPixelDetector(phone_pose=phone_pose, seed=17)
+    detector = VirtualZedRedPixelDetector(
+        phone_pose=phone_pose,
+        seed=17,
+        blur=RgbdBlurConfig(mode="both", sigma=0.5, kernel_size=5),
+    )
     q_arm = detector.q_template[detector.robot_indices.arm_q]
     q_base = np.array([1.5, 0.0, 0.0])
 

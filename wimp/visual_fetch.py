@@ -11,6 +11,7 @@
 """
 
 import argparse
+import json
 import os
 import time
 
@@ -27,6 +28,7 @@ from pydrake.all import (
 )
 
 from wimp import scene, sim
+from wimp.adding_noise.blur import RgbdBlurConfig
 from wimp.grasping.antipodal import PAD_CENTER_Y, pca_top_down_grasps
 from wimp.grasping.base_placement import APPROACH_TIME, choose_base
 from wimp.grasping.gripper_checker import GripperChecker
@@ -148,10 +150,18 @@ def main():
                     help="spawn the phone at a random surface pose")
     ap.add_argument("--surface", choices=("any", "floor", "furniture"), default="any",
                     help="restrict --random-phone to floor, furniture, or any surface")
+    ap.add_argument(
+        "--blur-mode", choices=("none", "color", "depth", "both"), default="none"
+    )
+    ap.add_argument("--blur-sigma", type=float, default=0.0)
+    ap.add_argument("--blur-kernel-size", type=int, default=5)
     ap.add_argument("--html", default=os.path.join(scene.REPO_ROOT, "outputs", "visual_fetch.html"))
     ap.add_argument("--wait", action="store_true")
     args = ap.parse_args()
 
+    blur_config = RgbdBlurConfig(
+        mode=args.blur_mode, sigma=args.blur_sigma, kernel_size=args.blur_kernel_size
+    )
     rng = np.random.default_rng(args.seed)
     t_all = time.time()
 
@@ -200,7 +210,9 @@ def main():
     else:
         phone_pose = None
 
-    detector = VirtualZedRedPixelDetector(phone_pose=phone_pose, seed=args.seed)
+    detector = VirtualZedRedPixelDetector(
+        phone_pose=phone_pose, seed=args.seed, blur=blur_config
+    )
     print(
         f"Virtual ZED red-pixel threshold: {detector.minimum_red_pixels} "
         f"(configured range {RED_PIXEL_THRESHOLD_RANGE})",
@@ -215,6 +227,7 @@ def main():
     belief_history = []
     banned_views = set()
     found = False
+    viewpoints_visited = 0
 
     # --- Phase 1: Purely Visual Grid-First NBV Search -----------------------
     grid_ids = assign_room_grids(cells, nx=2, ny=2)
@@ -288,6 +301,7 @@ def main():
         # Visual detection check at actual continuous pose q_base
         p_vis = visibility_matrix(q_base[None, :], cells)[0]
         found, red_pixels = detector.detects_phone(q_base, q_arm_stow)
+        viewpoints_visited += 1
         print(
             f"Step {step:2d} (look) : Grid {active_grid} | pose={np.round(q_base, 2)} | "
             f"red_pixels={red_pixels} / {detector.minimum_red_pixels} | found={found}",
@@ -344,7 +358,7 @@ def main():
         flush=True,
     )
 
-    wrist_camera = WristRgbdCamera(phone_pose=phone_pose)
+    wrist_camera = WristRgbdCamera(phone_pose=phone_pose, blur=blur_config)
     points_W, _ = wrist_camera.red_points_world(
         inspection.q_base, inspection.q_arm
     )
@@ -519,11 +533,24 @@ def main():
     )
     print("SUCCESS" if (lifted and in_hand) else "FAILURE",
           f"(lifted >= 10 cm: {lifted}, in hand: {in_hand})")
+    print(
+        "TRIAL_METRICS "
+        + json.dumps(
+            {
+                "success": bool(lifted and in_hand),
+                "time_to_grasp_s": float(t_close),
+                "viewpoints_visited": viewpoints_visited,
+                "phone_detected": found,
+            }
+        ),
+        flush=True,
+    )
 
-    os.makedirs(os.path.dirname(args.html), exist_ok=True)
-    with open(args.html, "w") as f:
-        f.write(meshcat.StaticHtml())
-    print(f"replay saved to {args.html}")
+    if args.html:
+        os.makedirs(os.path.dirname(args.html), exist_ok=True)
+        with open(args.html, "w") as f:
+            f.write(meshcat.StaticHtml())
+        print(f"replay saved to {args.html}")
     if args.wait:
         input("Meshcat is live; press Enter to exit.")
 

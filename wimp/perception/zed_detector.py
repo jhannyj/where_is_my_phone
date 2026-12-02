@@ -19,6 +19,7 @@ from pydrake.all import (
 )
 
 from wimp import scene
+from wimp.adding_noise.blur import RgbdBlurConfig, blur_color, blur_depth
 from wimp.NBV_Selection import (
     CAM_HEIGHT,
     CAM_OFFSET_XY,
@@ -74,8 +75,14 @@ def draw_red_pixel_threshold(
 class VirtualZedRedPixelDetector:
     """Render NBV's base-mounted virtual camera as a temporary ZED stand-in."""
 
-    def __init__(self, phone_pose=None, seed: int = 0):
+    def __init__(
+        self,
+        phone_pose=None,
+        seed: int = 0,
+        blur: RgbdBlurConfig = RgbdBlurConfig(),
+    ):
         self.minimum_red_pixels = draw_red_pixel_threshold(seed)
+        self.blur = blur
 
         builder = DiagramBuilder()
         plant, scene_graph = AddMultibodyPlantSceneGraph(builder, time_step=1e-3)
@@ -197,6 +204,9 @@ class VirtualZedRedPixelDetector:
             if include_depth
             else None
         )
+        color = blur_color(np.asarray(color.data), self.blur)
+        if depth is not None:
+            depth = blur_depth(np.asarray(depth.data), self.blur)
         X_WChassis = self.plant.CalcRelativeTransform(
             self.plant_context,
             self.plant.world_frame(),
