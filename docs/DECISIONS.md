@@ -433,10 +433,119 @@ ranking, then consider a richer view-utility model.
 
 ---
 
+> **D-019 to D-022 were recorded after the fact** (2026-12-03), by reading the
+> code merged into `main` up to commit `0bb3b4b`. They describe what the code
+> does. The "why" and "options" rows were reconstructed, so **the author of
+> each one should confirm or correct them** before we use them in the report
+> (git authors noted per entry).
+
+## D-019 Phone-location belief: discrete grid over surface cells ✅ (resolves OPEN-6)
+
+**Author (git):** akuay, crystalmelon. **Code:** `wimp/NBV_Selection.py`,
+`wimp/grid_collisions.py`.
+
+| Option | Pros | Cons |
+|---|---|---|
+| **Discrete grid of cells on upward-facing surfaces** (0.10 m spacing) | Exact Bayes update for "looked and missed"; easy to multiply in an audio likelihood; only places a phone can rest | Grid size grows with room area; resolution caps location accuracy |
+| Particles | Continuous; D-014 already accepts them | Needs resampling; negative ("miss") evidence can deplete particles |
+| Gaussian | Cheap, closed form | Cannot represent "not here" or several candidate surfaces |
+
+**Decision:** belief `b` is a probability over cells from
+`generate_top_surface_grid` (floor and furniture tops, 0.10 m spacing,
+0.05 m edge inset), initially uniform. After a view that misses:
+`b ← b · (1 − P[v])`, normalized. Audio-visual runs also multiply in a TDOA
+likelihood over the cells (D-021). The audio-only demo (`audio_fetch.py`)
+uses its own 3D grid instead (`AudioBelief3D`, 0.2 m, then a 2.5 cm local
+refinement).
+
+**Revisit if:** the 0.10 m resolution limits the handoff to grasping, or the
+grid gets too slow for larger rooms.
+
+## D-020 Viewpoint selection: greedy detection probability per unit time ✅ (resolves OPEN-3)
+
+**Author (git):** akuay, crystalmelon. **Code:** `wimp/NBV_Selection.py`,
+`wimp/visual_fetch.py`, `wimp/audio_visual_fetch.py`.
+
+| Option | Pros | Cons |
+|---|---|---|
+| **Greedy: maximize `P(detect at v) / (travel time + look time)`** | One line, fast; trades information against cost directly | Myopic, no lookahead; travel time is a rough turn-drive-turn estimate, not the planned path |
+| Information gain (entropy reduction) per cost | More principled | Costlier to compute for every candidate view |
+| Coverage / frontier exploration | Standard for unknown maps | Ignores the belief, so audio could not steer it |
+
+**Decision:** candidate viewpoints are collision-free (x, y, yaw) on a 0.5 m
+grid with 8 headings. `P[v, c]` = in camera frustum (90° × 60°,
+0.3–5 m) × range falloff (1 up to 2 m, 0 at 5 m) × 0.95. Pick
+`argmax (P @ b) / (travel_time + 1 s)`; already-visited views are banned.
+Audio-visual additionally splits the room into 2 × 2 sectors and searches the
+sector with the most belief mass first ("grid-first"), switching once a
+sector is cleared.
+
+**Known simplifications (stand-ins):** `occluded()` returns "nothing
+occluded", so the planning model assumes furniture never blocks the view (the
+rendered image used for detection does include occlusion, D-016). The
+`SMOKE` factor in `P` is fixed at 1.0 and is not linked to the blur level
+used for smoke (E-9).
+
+**Revisit if:** the planner keeps choosing views that turn out to be blocked
+(implement `occluded()` with ray casts), or search time is dominated by
+back-and-forth travel (add lookahead).
+
+## D-021 Audio sensor model: 4-microphone TDOA ✅
+
+**Author (git):** crystalmelon. **Code:** `wimp/perception/audio_sensor.py`,
+`wimp/perception/audio_belief.py`.
+
+**Context:** the proposal described the audio signal as a noisy bearing and
+loudness with Gaussian noise and outliers. The code models time differences
+of arrival (TDOA) instead.
+
+| Option | Pros | Cons |
+|---|---|---|
+| Bearing + loudness (proposal) | Simple, matches the proposal text | Loudness depends on unknown source power; bearing alone gives no range |
+| **TDOA from a 4-mic tetrahedral array** | Closer to real sound localization; gives 3D direction and some range information | More parameters to justify; array is small (0.15 m) |
+
+**Decision:** four microphones on the gripper (one reference, +0.15 m in x,
+y, z). `listen()` returns 3 TDOAs with Gaussian noise
+σ = 4×10⁻⁵ s + 1.5×10⁻⁵ s per metre of distance, plus with probability 0.15
+an echo bias (σ = 2×10⁻⁴ s). The belief uses a robust likelihood (Gaussian +
+small outlier floor). The true phone position is only accessible through
+`listen()`.
+
+**Revisit if:** staff expect the proposal's bearing/loudness model, or the
+noise levels turn out to make audio nearly perfect or useless (sweep them in
+E-11).
+
+## D-022 Base motion: car-like Reeds–Shepp planner is the default ✅
+
+**Author (git):** crystalmelon. **Code:** `wimp/planning/car_base_planner.py`,
+`wimp/planning/reeds_shepp.py`.
+
+| Option | Pros | Cons |
+|---|---|---|
+| Skid-steer, turn in place + straight (D-015) | Shortest planning; matches D-015 | Stop-and-turn motion looks poor (E-7) |
+| **Car-like: RRT-Connect with Reeds–Shepp edges** (forward/reverse arcs + straights, turning radius 0.6 m) | Smooth motion, no spinning in place; same RRT-Connect + shortcutting code | Wider turns need more room; a skid-steer base does not actually require them |
+
+**Decision:** `visual_fetch` and `audio_visual_fetch` use `CarBasePlanner`
+(radius 0.6 m, RRT step 0.6, edge resolution 0.06) by default; `--skid-steer`
+switches back to D-015's planner. D-015 is still valid as the alternative.
+
+**Revisit if:** the car planner fails in tight spots that the skid-steer
+planner handles, or time-to-grasp differs a lot between the two (E-7).
+
+---
+
 ## Planned experiments (to revisit once real challenges show up)
 
 These choices were made to make progress. Jhanny noted that, since this is
 an experiment, we should test alternatives when we hit real problems:
+
+**Status 2026-12-03:** only E-9 has a runner (`wimp/adding_noise/run_trials.py`);
+no results are committed yet. All others are not started; E-5 waits on
+OPEN-1. Each run prints one `TRIAL_METRICS` line with `success`,
+`time_to_grasp_s`, `viewpoints_visited`, `phone_detected`. Of the proposal's
+metrics, **"fraction of room explored before detection" is not logged**, and
+"lift without collision" is not checked separately (success = lifted ≥ 10 cm
+and phone within 3 cm of the pads).
 
 - **E-1 Audio ablation (D-014):** audio used for search only vs. for search
   *and* base placement. Separates the two ways audio could help.
@@ -474,6 +583,11 @@ an experiment, we should test alternatives when we hit real problems:
   report detection and grasp success, time-to-grasp, and viewpoints.
 - **E-5 Base planner on the unknown map** (OPEN-1): A* on the 2D projected
   voxel map vs. RRT-Connect against the voxel map.
+- **E-11 Audio noise sweep (D-021):** vary TDOA noise and echo probability to
+  find where audio stops helping. Shows how much of method B's advantage
+  depends on the chosen noise levels.
+- **E-12 Car vs. skid-steer base (D-022):** `--skid-steer` vs. default, for
+  planning failures and time-to-grasp.
 
 ---
 
@@ -482,11 +596,14 @@ an experiment, we should test alternatives when we hit real problems:
 - **OPEN-1: Base planner when the map is unknown** (voxel map built from
   depth). Options: A* / D* Lite on a 2D projection of the voxel map (treating
   unknown space as free or as occupied); RRT-Connect against the voxel map,
-  with replanning as the map grows. Jhanny expects A*; decide when the voxel
-  map exists.
-- **OPEN-3: Viewpoint selection** (information gain vs. travel cost), and how
-  the audio bearing/loudness enters it (prior over target location, Bayes
-  filter, ...).
-- **OPEN-6: Belief representation for the phone pose** (particles vs.
-  Gaussian vs. occupancy grid over candidate locations). D-014 already
-  accepts particles.
+  with replanning as the map grows. Jhanny expects A*.
+  **Status 2026-12-03:** the voxel map exists (`wimp/voxel_map_generation.py`,
+  `wimp/voxel_map_functions.py`, plus `planning/conservative_base_map.py`),
+  but neither fetch pipeline uses it: base planning, viewpoint filtering and
+  arm planning all check collisions against the full known scene
+  (`PlanningScene`). So the robot still has a privileged map, like D-010's
+  privileged pose. Either wire the voxel map in, or record "known map" as a
+  stated simplification. Also, the proposal's "fraction of room explored"
+  metric needs a map of what has been seen; the voxel map could supply it.
+
+Resolved: OPEN-3 → D-020, OPEN-6 → D-019.

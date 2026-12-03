@@ -46,17 +46,21 @@ optimization IK, diff-IK approach) → state machine coordinating everything.
 
 ## Current target
 
-Aim directly for the **11/20 milestone**: find and grasp the phone using
-vision + audio (method B). The 10/30 "known map" milestone is not a
-deliverable, but its base planner is a building block and already exists.
-The vision-only search (11/13 milestone, method A) is NOT optional: it is
-the baseline the course requires us to compare against, and it shares almost
-all of its code with method B. Simplifications so far: the robot knows its
-own pose exactly (no vSLAM; see D-010).
+**Experiments and data.** Both methods run end to end: method A
+(`wimp.visual_fetch`) and method B (`wimp.audio_visual_fetch`) search, detect
+the phone from rendered images, estimate its pose from wrist RGB-D, and grasp
+and lift it. Jhanny owns data collection and presentation: collect as much
+useful data as possible, show it several ways, then trim to what is
+presented.
 
-Status 2026-11-18: known-pose grasp-and-lift works (`wimp.fetch_phone`).
-Next: perception (voxel map, phone detection), so the phone pose is no
-longer privileged.
+Simplifications so far: the robot knows its own pose exactly (no vSLAM;
+D-010), and it plans against the full known scene, not the voxel map
+(OPEN-1). Smoke is modeled as image blur (E-9).
+
+Status 2026-12-03: `wimp.adding_noise.run_trials` runs paired 50-trial
+comparisons over blur conditions; no results committed yet. The "fraction of
+room explored" metric is not logged yet. D-019 to D-022 were recorded after
+the fact and need their authors to confirm.
 
 ## Team and ownership (from the proposal)
 
@@ -82,6 +86,17 @@ longer privileged.
   (antipodal sampling, floating-gripper filter, IK / diff IK, base
   placement), `sim.py` (simulation + PD control), `drive_to_goal.py` and
   `fetch_phone.py` (demos; fetch_phone = known-pose grasp-and-lift).
+  `planning/car_base_planner.py` + `reeds_shepp.py` (default car-like base
+  planner, D-022), `planning/conservative_base_map.py`.
+  `perception/` (red-pixel detector `zed_detector.py`, wrist RGB-D
+  `wrist_camera.py` / `inspection.py`, TDOA `audio_sensor.py` /
+  `audio_belief.py`). `NBV_Selection.py` + `grid_collisions.py` (belief grid
+  and viewpoint selection), `voxel_map_*.py` (voxel map, not yet used by the
+  pipelines). `visual_fetch.py` (method A), `audio_visual_fetch.py`
+  (method B), `audio_fetch.py` (audio-only demo). `adding_noise/`
+  (`blur.py` smoke proxy, `run_trials.py` experiment runner; each run prints
+  a `TRIAL_METRICS {json}` line). Replays and outputs go to `outputs/`
+  (gitignored).
 - `tests/` — pytest tests.
 - `docs/DECISIONS.md` — algorithm decision log (see above).
 - `README.md` — environment setup (uv + Python 3.13 venv, `drake`,
