@@ -18,6 +18,8 @@ import time
 
 import numpy as np
 
+from concurrent.futures import ProcessPoolExecutor, as_completed
+
 BLUR_MODES = ("color", "depth", "both")
 METHOD_MODULES = {
     "visual": "wimp.visual_fetch",
@@ -235,6 +237,12 @@ def main() -> None:
     parser.add_argument("--no-clear-baseline", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument(
+        "--workers",
+        type=int,
+        default=min(4, os.cpu_count() or 1),
+        help="number of parallel trial subprocesses",
+    )
+    parser.add_argument(
         "--output-dir",
         default=os.path.join(
             "outputs", "adding_noise", datetime.now().strftime("%Y%m%d-%H%M%S-%f")
@@ -245,6 +253,8 @@ def main() -> None:
         parser.error("--trials must be positive")
     if args.timeout_s <= 0:
         parser.error("--timeout-s must be positive")
+    if args.workers <= 0:
+        parser.error("--workers must be positive")
     try:
         conditions = build_conditions(
             args.modes,
@@ -258,7 +268,8 @@ def main() -> None:
     total_runs = len(conditions) * args.trials * len(args.methods)
     print(
         f"Experiment: {args.trials} paired trials x {len(args.methods)} methods "
-        f"x {len(conditions)} conditions = {total_runs} runs",
+        f"x {len(conditions)} conditions = {total_runs} runs "
+        f"(workers={args.workers})",
         flush=True,
     )
     if args.dry_run:
@@ -276,6 +287,7 @@ def main() -> None:
     if trials_path.exists():
         parser.error(f"trial output already exists: {trials_path}")
     logs_dir.mkdir(parents=True, exist_ok=True)
+
     rows = []
     fieldnames = [
         "method",
@@ -297,22 +309,61 @@ def main() -> None:
         "failure_reason",
         "log_file",
     ]
+
+    jobs = []
     run_number = 0
+    for condition in conditions:
+        for trial in range(1, args.trials + 1):
+            seed = args.seed + trial - 1
+            phone = _phone_pose_for_seed(seed)
+            for method in args.methods:
+                run_number += 1
+                log_path = logs_dir / (
+                    f"{run_number:04d}_{method}_{condition.mode}_"
+                    f"s{condition.sigma:g}_t{trial:03d}.log"
+                )
+                jobs.append((method, condition, trial, seed, phone, log_path))
+
+    def _record_row(completed_idx: int, row: dict, writer, file) -> None:
+        rows.append(row)
+        writer.writerow(row)
+        file.flush()
+        print(
+            f"[{completed_idx}/{total_runs}] {row['method']} "
+            f"{row['blur_mode']} sigma={row['sigma']:g} "
+            f"trial={row['trial']}/{args.trials}: "
+            f"{'SUCCESS' if row['success'] else 'FAILURE'} "
+            f"detected={row['detected']} "
+            f"t_grasp={row['time_to_grasp_s']}",
+            flush=True,
+        )
+        _write_summary(rows, output_dir / "summary.csv")
+
+    completed = 0
     with trials_path.open("w", newline="", encoding="utf-8") as file:
         writer = csv.DictWriter(file, fieldnames=fieldnames)
         writer.writeheader()
         file.flush()
-        for condition in conditions:
-            for trial in range(1, args.trials + 1):
-                seed = args.seed + trial - 1
-                phone = _phone_pose_for_seed(seed)
-                for method in args.methods:
-                    run_number += 1
-                    log_path = logs_dir / (
-                        f"{run_number:04d}_{method}_{condition.mode}_"
-                        f"s{condition.sigma:g}_t{trial:03d}.log"
-                    )
-                    row = _run_one(
+
+        if args.workers == 1:
+            for method, condition, trial, seed, phone, log_path in jobs:
+                row = _run_one(
+                    method,
+                    condition,
+                    trial,
+                    seed,
+                    phone,
+                    args.steps,
+                    args.timeout_s,
+                    log_path,
+                )
+                completed += 1
+                _record_row(completed, row, writer, file)
+        else:
+            with ProcessPoolExecutor(max_workers=args.workers) as pool:
+                futures = [
+                    pool.submit(
+                        _run_one,
                         method,
                         condition,
                         trial,
@@ -322,23 +373,14 @@ def main() -> None:
                         args.timeout_s,
                         log_path,
                     )
-                    rows.append(row)
-                    writer.writerow(row)
-                    file.flush()
-                    print(
-                        f"[{run_number}/{total_runs}] {method} "
-                        f"{condition.mode} sigma={condition.sigma:g} "
-                        f"trial={trial}/{args.trials}: "
-                        f"{'SUCCESS' if row['success'] else 'FAILURE'} "
-                        f"detected={row['detected']} "
-                        f"t_grasp={row['time_to_grasp_s']}",
-                        flush=True,
-                    )
-                    _write_summary(rows, output_dir / "summary.csv")
+                    for method, condition, trial, seed, phone, log_path in jobs
+                ]
+                for future in as_completed(futures):
+                    completed += 1
+                    _record_row(completed, future.result(), writer, file)
 
     print(f"Trial data: {trials_path}")
     print(f"Summary: {output_dir / 'summary.csv'}")
-
 
 if __name__ == "__main__":
     main()

@@ -6,7 +6,8 @@ configuration as the navigation planner. See wimp.planning.planning_scene.
 """
 
 from functools import lru_cache
-
+import os
+import tempfile
 import numpy as np
 from wimp.grid_collisions import generate_top_surface_grid
 from wimp.planning.planning_scene import PlanningScene
@@ -170,6 +171,25 @@ def red_mask(rgb_image, min_red=80, dominance_ratio=1.5):
         & (r > dominance_ratio * b)
     )
 
+def load_or_build_nbv(cache_path: str):
+    """Load precomputed (cells, viewpoints, P) from disk, or compute and cache."""
+    if os.path.exists(cache_path):
+        data = np.load(cache_path)
+        return data["cells"], data["viewpoints"], data["P"]
+
+    cells = make_cells()
+    viewpoints = make_viewpoints()
+    P = visibility_matrix(viewpoints, cells)
+    seen = P.max(axis=0) > 0
+    cells, P = cells[seen], P[:, seen].astype(np.float32)
+
+    os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+    # Atomic write so parallel workers don't read a half-written file
+    fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(cache_path), suffix=".npz")
+    os.close(fd)
+    np.savez(tmp_path, cells=cells, viewpoints=viewpoints, P=P)
+    os.replace(tmp_path, cache_path)
+    return cells, viewpoints, P
 
 def main(max_steps=60):
     from wimp.perception.zed_detector import VirtualZedRedPixelDetector

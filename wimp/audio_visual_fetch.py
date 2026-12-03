@@ -55,6 +55,7 @@ from wimp.NBV_Selection import (
     make_cells,
     make_viewpoints,
     select_next_viewpoint,
+    load_or_build_nbv,
     update_after_miss,
     visibility_matrix,
 )
@@ -199,11 +200,14 @@ def main():
     )
 
     # Build NBV surface cells, viewpoints, and visibility matrix first
-    cells = make_cells()
-    viewpoints = make_viewpoints()
-    P = visibility_matrix(viewpoints, cells)
-    seen = P.max(axis=0) > 0
-    cells, P = cells[seen], P[:, seen]
+    # cells = make_cells()
+    # viewpoints = make_viewpoints()
+    # P = visibility_matrix(viewpoints, cells)
+    # seen = P.max(axis=0) > 0
+    # cells, P = cells[seen], P[:, seen]
+    # Load cached NBV surface cells, viewpoints, and visibility matrix (or build once)
+    nbv_cache = os.path.join(scene.REPO_ROOT, "outputs", "nbv_cache.npz")
+    cells, viewpoints, P = load_or_build_nbv(nbv_cache)
     print(f"NBV setup: {len(cells)} visible surface cells, {len(viewpoints)} viewpoints")
 # Choose phone pose (CLI override, random surface, or default)
     if args.phone:
