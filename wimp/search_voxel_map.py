@@ -94,6 +94,9 @@ SEARCH_MIN_HITS = 1
 DEPTH_STRIDE = 2
 MARCH_STEP_FRACTION = 0.5
 MAP_BOUNDS = ((-5.3, 5.3), (-5.3, 5.3), (-0.3, 2.7))
+# The room interior (walls at |x|, |y| = 5, wall height 2.5 m): the volume of
+# the D-025 voxel known-fraction metric (SearchVoxelMap.room_counts).
+ROOM_INTERIOR = ((-5.0, 5.0), (-5.0, 5.0), (0.0, 2.5))
 _MAX_SAMPLES_PER_CHUNK = 1_000_000
 
 UNKNOWN, FREE, OCCUPIED = 0, 1, 2
@@ -283,6 +286,25 @@ class SearchVoxelMap:
             "free": int(np.count_nonzero(self._grid == FREE)),
             "total": int(self._grid.size),
         }
+
+    def room_counts(self, bounds=ROOM_INTERIOR) -> dict:
+        """Occupied / free / total voxels whose centres lie inside ``bounds``
+        (default: the room interior, x, y in [-5, 5], z in [0, 2.5] m), and
+        ``known_fraction`` = (occupied + free) / total: the D-025 voxel
+        "explored" metric (evaluation only). Unlike counts(), this leaves out
+        the walls, the space under the floor and the grid's border, which can
+        never be seen; voxels inside furniture or above the camera's view
+        still count in the total, so 1.0 is not reachable."""
+        sl = []
+        for axis, (lo, hi) in enumerate(bounds):
+            centres = (np.arange(self._shape[axis]) + self._lo_idx[axis] + 0.5) * self.s
+            inside = np.flatnonzero((centres > lo) & (centres < hi))
+            sl.append(slice(int(inside[0]), int(inside[-1]) + 1))
+        sub = self._grid[tuple(sl)]
+        occ = int(np.count_nonzero(sub == OCCUPIED))
+        free = int(np.count_nonzero(sub == FREE))
+        return {"occupied": occ, "free": free, "total": int(sub.size),
+                "known_fraction": (occ + free) / sub.size if sub.size else 0.0}
 
     def march(self, start, ends):
         """March straight segments from one point ``start`` to each of ``ends``.

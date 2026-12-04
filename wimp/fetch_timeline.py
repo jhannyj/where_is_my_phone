@@ -36,6 +36,28 @@ class FetchTimeline:
     t_parked: float  # base reaches the parking pose (end of all driving)
     t_close: float  # gripper starts closing = time-to-grasp metric
     t_end: float
+    t_inspect_end: float = float("nan")  # arm back in stow after the wrist-camera view
+    t_lift_start: float = float("nan")   # gripper closed (close_time hold over), lift starts
+
+    def phases(self, t_search: float):
+        """[(name, t_start, t_end)] of the executed run (D-026 collision
+        phase, per-phase time breakdown). ``t_search`` = simulated duration
+        of the search moves (SearchResult.search_time_s).
+
+        search   0 .. t_search             search moves (and D-032.2 turns)
+        approach t_search .. t_inspection  drive(s) to the wrist-camera pose
+        inspect  .. t_inspect_end          arm to the camera posture and back
+        park     .. t_parked               drive to the parking pose
+        grasp    .. t_lift_start           arm to pregrasp, straight approach,
+                                           gripper closing
+        lift     .. t_end                  lift and settle
+        """
+        bounds = [("search", 0.0, t_search), ("approach", t_search, self.t_inspection),
+                  ("inspect", self.t_inspection, self.t_inspect_end),
+                  ("park", self.t_inspect_end, self.t_parked),
+                  ("grasp", self.t_parked, self.t_lift_start),
+                  ("lift", self.t_lift_start, self.t_end)]
+        return [(n, float(a), float(b)) for n, a, b in bounds]
 
 
 def end_pose(traj) -> np.ndarray:
@@ -110,4 +132,6 @@ def build_fetch_timeline(
         sim.ramp(sim.GRIPPER_OPEN, sim.GRIPPER_CLOSED, gripper_ramp),
         sim.hold(sim.GRIPPER_CLOSED, t_end - t_close - gripper_ramp),
     ])
-    return FetchTimeline(base, arm, gripper, t_inspection, t_parked, t_close, t_end)
+    return FetchTimeline(base, arm, gripper, t_inspection, t_parked, t_close, t_end,
+                         t_inspect_end=t_inspection + arm_inspect.end_time(),
+                         t_lift_start=t_close + close_time)

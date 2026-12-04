@@ -61,9 +61,12 @@ viewpoint occlusion, D-023). Smoke is distance-based haze on both cameras
 
 Status 2026-12-04: `wimp.adding_noise.run_trials` runs paired 50-trial
 comparisons over the smoke levels 0 / 0.3 / 0.6 / 0.9 (`--experiment blur`
-for the E-9 blur proxies); no results committed yet. The "fraction of
-room explored" metric is not logged yet. D-019 to D-022 were recorded after
-the fact and need their authors to confirm.
+for the E-9 blur proxies), with the D-032 protocol (60-look budget, turn to
+the view's heading before a look, paired random starts) and full logging:
+D-025 explored metrics, D-026 collision-checked success, one row per run
+plus a raw per-look log (see "Running a batch" below). A 24-run pilot
+exists; no full results yet. D-019 to D-022 were recorded after the fact
+and need their authors to confirm.
 
 ## Team and ownership (from the proposal)
 
@@ -108,9 +111,19 @@ the fact and need their authors to confirm.
   (method B; same loop plus an audio update per step), `audio_fetch.py`
   (audio-only demo). `adding_noise/`
   (`smoke.py` D-029 haze, `blur.py` E-9 blur proxy, `run_trials.py`
-  experiment runner; each run prints
-  a `TRIAL_METRICS {json}` line). Replays and outputs go to `outputs/`
-  (gitignored).
+  experiment runner). Every fetch run prints one `TRIAL_METRICS {json}`
+  line, also on failure (`trial_log.py`: keys, D-025 explored metrics,
+  raw per-look log schema); `fetch_trial.py` (random / given start pose
+  D-032.4, contact-checked simulation and scoring D-026; `sim.py` holds the
+  `ContactMonitor`), `filmstrip.py` (search-camera images -> one PNG).
+  Replays and outputs go to `outputs/` (gitignored).
+- **Running a batch:** `./docker_run.sh python -m wimp.adding_noise.run_trials
+  --trials 3 --workers 4` (default 50 trials x 4 smoke levels x 2 methods,
+  60 looks, paired random starts; trial runs never open Meshcat). Output:
+  one folder `outputs/trials/<date-time>/` with `manifest.json`,
+  `trials.csv` (one row per run: every TRIAL_METRICS key + `search_*` +
+  `motion_*`), `summary.csv`, `failures.csv`, `logs/`,
+  `raw/<run>.json|.npz`. Details in README ("Smoke experiment").
 - `data/calibration/` — versioned calibration data the code loads
   (`detection_range.json`), with its raw counts (CSV) and plot (PNG).
   Regenerate with `python -m wimp.calibrate_detection`.

@@ -48,6 +48,10 @@ class BasePlan:
 
 
 class BasePlanner:
+    # A skid-steer base can turn in place (D-015); the search uses this to
+    # turn to a view's heading before looking (D-032.2).
+    can_turn_in_place = True
+
     def __init__(self, ps: Optional[PlanningScene] = None):
         self.ps = ps if ps is not None else PlanningScene()
         lo, hi = -scene.ROOM_HALF_EXTENT, scene.ROOM_HALF_EXTENT

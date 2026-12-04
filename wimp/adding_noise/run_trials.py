@@ -1,20 +1,49 @@
-"""Run paired 50-trial visual and audio-visual comparisons per smoke level.
+"""Run paired visual and audio-visual trials per smoke level and log everything.
 
 Default: the proposal's smoke levels 0 / 0.3 / 0.6 / 0.9 (D-029 haze) x both
-methods. The E-9 blur proxies are a side experiment (--experiment blur).
-Run inside the Drake environment:
+methods x 50 seeds, 60-look search budget (D-032.1), paired random start
+poses (D-032.4). The E-9 blur proxies are a side experiment (--experiment
+blur). Run inside the Drake environment:
     python -m wimp.adding_noise.run_trials
     python -m wimp.adding_noise.run_trials --smoke-levels 0 0.9 --trials 10
+    python -m wimp.adding_noise.run_trials --trials 3 --workers 4 --output-dir outputs/trials/pilot
     python -m wimp.adding_noise.run_trials --experiment blur --modes color --sigmas 1.0
+
+Pairing: trial i uses seed = --seed + i - 1 for every method and condition.
+The seed fixes the phone pose (on the coffee table, drawn here), the robot's
+start pose (drawn by the fetch script from the seed, --random-start) and the
+detector's red-pixel threshold (drawn from the seed), so the two methods and
+all smoke levels see the same start, phone and threshold for a seed. The
+runner checks this afterwards from the logged values (manifest
+"pairing_ok").
+
+Output folder (one per batch; default outputs/trials/<date-time>/):
+    manifest.json   git commit and dirty files, arguments, calibration hash,
+                    dates, conditions, seeds, pairing check
+    trials.csv      one row per run: runner fields, every TRIAL_METRICS key,
+                    SEARCH_STATS as search_*, BASE_MOTION as motion_<phase>_*
+    summary.csv     per method and condition: rates and means
+    failures.csv    per method and condition: count of each failure_stage
+    logs/<run>.log  the run's full stdout / stderr
+    raw/<run>.json  the run's raw trial log (per-look records, contacts,
+                    timeline; schema in wimp/trial_log.py) and raw/<run>.npz
+                    (beliefs and observed cells per look)
+    camera/<run>/look_NN.png + filmstrips/<run>.png   only with --filmstrips
+
+Meshcat (K-4): trial runs never open Meshcat (--no-meshcat), and the runner
+removes MESHCAT_PORT from every run's environment, so parallel workers can
+never bind the same fixed port.
 """
 
 import argparse
 import csv
 from dataclasses import dataclass
 from datetime import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import subprocess
 import sys
@@ -25,7 +54,16 @@ import numpy as np
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
 from wimp.adding_noise.smoke import SMOKE_LEVELS
+from wimp.trial_log import (
+    BASE_MOTION_KEYS,
+    BASE_MOTION_PHASES,
+    METRIC_KEYS,
+    REQUIRED_METRIC_KEYS,
+    SEARCH_STATS_KEYS,
+)
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+CALIBRATION_FILE = REPO_ROOT / "data" / "calibration" / "detection_range.json"
 BLUR_MODES = ("color", "depth", "both")
 # Default smoke levels (D-029; the proposal's 0 / 0.3 / 0.6 / 0.9).
 DEFAULT_SMOKE_LEVELS = SMOKE_LEVELS
@@ -34,12 +72,32 @@ DEFAULT_SMOKE_LEVELS = SMOKE_LEVELS
 # (D-024, D-029, wimp/calibrate_detection.py).
 DEFAULT_SIGMAS = (0.5, 1.0, 1.5)
 DEFAULT_KERNEL_SIZE = 5
+# Search budget of every trial (D-032.1): 60 looks, cut later at any limit.
+# Same as wimp.search_loop.DEFAULT_SEARCH_STEPS (not imported here to keep
+# the runner free of Drake imports; tested).
+DEFAULT_STEPS = 60
 EXPERIMENTS = ("smoke", "blur")
 METHOD_MODULES = {
     "visual": "wimp.visual_fetch",
     "audio_visual": "wimp.audio_visual_fetch",
 }
 METRICS_PATTERN = re.compile(r"^TRIAL_METRICS (.+)$", re.MULTILINE)
+SEARCH_STATS_PATTERN = re.compile(r"^SEARCH_STATS (.+)$", re.MULTILINE)
+BASE_MOTION_PATTERN = re.compile(r"^BASE_MOTION (.+)$", re.MULTILINE)
+
+# Columns of trials.csv: what the runner knows, then every TRIAL_METRICS key
+# (wimp/trial_log.METRIC_KEYS), then SEARCH_STATS and BASE_MOTION.
+RUNNER_COLUMNS = (
+    "run_id", "method", "smoke", "blur_mode", "sigma", "kernel_size", "trial", "seed",
+    "phone_x", "phone_y", "phone_yaw_deg", "random_start", "steps",
+    "detected", "success", "time_to_grasp_s", "viewpoints_visited",
+    "wall_time_s", "return_code", "timed_out", "failure_reason", "log_file",
+    "raw_log", "raw_log_ok",
+)
+METRIC_COLUMNS = tuple(k for k in METRIC_KEYS if k not in RUNNER_COLUMNS)
+SEARCH_COLUMNS = tuple(f"search_{k}" for k in SEARCH_STATS_KEYS)
+MOTION_COLUMNS = tuple(f"motion_{p}_{k}" for p in BASE_MOTION_PHASES for k in BASE_MOTION_KEYS)
+TRIAL_COLUMNS = RUNNER_COLUMNS + METRIC_COLUMNS + SEARCH_COLUMNS + MOTION_COLUMNS
 
 
 @dataclass(frozen=True)
@@ -50,6 +108,17 @@ class BlurCondition:
     sigma: float
     kernel_size: int
     smoke: float = 0.0
+
+
+@dataclass(frozen=True)
+class RunOptions:
+    """Per-run flags the runner passes to every fetch script."""
+
+    random_start: bool = True      # D-032.4 paired random start (else the fixed start)
+    raw_log: Path | None = None    # --trial-log path (None: next to the log file)
+    arrays: bool = True            # write the .npz next to the raw log
+    camera_dir: Path | None = None  # --camera-dir (filmstrips)
+    run_id: str = ""
 
 
 def build_smoke_conditions(
@@ -91,10 +160,25 @@ def parse_trial_metrics(log_text: str) -> dict | None:
     if not matches:
         return None
     metrics = json.loads(matches[-1])
-    required = {"success", "time_to_grasp_s", "viewpoints_visited", "phone_detected"}
+    required = set(REQUIRED_METRIC_KEYS)
     if not required.issubset(metrics):
         raise ValueError(f"trial metrics are missing keys: {required - metrics.keys()}")
     return metrics
+
+
+def parse_search_stats(log_text: str) -> dict | None:
+    """The run's SEARCH_STATS line (last one), or None."""
+    matches = SEARCH_STATS_PATTERN.findall(log_text)
+    return json.loads(matches[-1]) if matches else None
+
+
+def parse_base_motion(log_text: str) -> dict:
+    """{phase: report} of the run's BASE_MOTION lines (last one per phase)."""
+    out = {}
+    for line in BASE_MOTION_PATTERN.findall(log_text):
+        report = json.loads(line)
+        out[report.get("phase", "?")] = report
+    return out
 
 
 def _phone_pose_for_seed(seed: int) -> tuple[float, float, float]:
@@ -107,6 +191,39 @@ def _phone_pose_for_seed(seed: int) -> tuple[float, float, float]:
     )
 
 
+def run_environment(base_env=None) -> dict:
+    """Environment of one trial subprocess (K-4): the parent's, without
+    MESHCAT_PORT, so no run binds a fixed Meshcat port (trial runs do not
+    open Meshcat at all; if one ever does, Drake picks a free port)."""
+    env = dict(os.environ if base_env is None else base_env)
+    env.pop("MESHCAT_PORT", None)
+    return env
+
+
+def build_command(method, condition, seed, phone, steps, options: RunOptions,
+                  raw_log: Path) -> list[str]:
+    command = [
+        sys.executable, "-m", METHOD_MODULES[method],
+        "--steps", str(steps),
+        "--seed", str(seed),
+        "--phone", *(f"{value:.8f}" for value in phone),
+        "--blur-mode", condition.mode,
+        "--blur-sigma", str(condition.sigma),
+        "--blur-kernel-size", str(condition.kernel_size),
+        "--smoke", f"{condition.smoke:g}",
+        "--html", "",
+        "--no-meshcat",
+        "--trial-log", str(raw_log),
+    ]
+    if options.random_start:
+        command.append("--random-start")
+    if not options.arrays:
+        command.append("--no-arrays")
+    if options.camera_dir is not None:
+        command += ["--camera-dir", str(options.camera_dir)]
+    return command
+
+
 def _run_one(
     method: str,
     condition: BlurCondition,
@@ -116,29 +233,11 @@ def _run_one(
     steps: int,
     timeout_s: float,
     log_path: Path,
+    options: RunOptions = RunOptions(),
 ) -> dict:
-    module = METHOD_MODULES[method]
-    command = [
-        sys.executable,
-        "-m",
-        module,
-        "--steps",
-        str(steps),
-        "--seed",
-        str(seed),
-        "--phone",
-        *(f"{value:.8f}" for value in phone),
-        "--blur-mode",
-        condition.mode,
-        "--blur-sigma",
-        str(condition.sigma),
-        "--blur-kernel-size",
-        str(condition.kernel_size),
-        "--smoke",
-        f"{condition.smoke:g}",
-        "--html",
-        "",
-    ]
+    log_path = Path(log_path)
+    raw_log = Path(options.raw_log) if options.raw_log is not None else log_path.with_suffix(".json")
+    command = build_command(method, condition, seed, phone, steps, options, raw_log)
 
     started = time.monotonic()
     timed_out = False
@@ -151,6 +250,8 @@ def _run_one(
                 stderr=subprocess.STDOUT,
                 check=False,
                 timeout=timeout_s,
+                env=run_environment(),
+                cwd=str(REPO_ROOT),
             )
             return_code = result.returncode
         except subprocess.TimeoutExpired:
@@ -159,21 +260,19 @@ def _run_one(
     wall_time_s = time.monotonic() - started
     log_text = log_path.read_text(encoding="utf-8", errors="replace")
     metrics = parse_trial_metrics(log_text)
+    search = parse_search_stats(log_text) or {}
+    motion = parse_base_motion(log_text)
     detected = (
         metrics["phone_detected"]
         if metrics is not None
         else "Red-pixel threshold reached" in log_text
     )
     success = bool(metrics["success"]) if metrics is not None else False
-    time_to_grasp_s = (
-        metrics["time_to_grasp_s"] if metrics is not None else None
-    )
-    viewpoints_visited = (
-        metrics["viewpoints_visited"] if metrics is not None else None
-    )
     failure_reason = ""
     if timed_out:
         failure_reason = f"timeout after {timeout_s:g} seconds"
+    elif metrics is not None and metrics.get("failure_reason"):
+        failure_reason = str(metrics["failure_reason"])
     elif return_code != 0:
         failure_reason = f"fetch process exited with status {return_code}"
     elif metrics is None:
@@ -181,7 +280,20 @@ def _run_one(
     elif not success:
         failure_reason = "phone did not meet lift-and-in-hand success criteria"
 
-    return {
+    row = {k: (metrics or {}).get(k) for k in METRIC_COLUMNS}
+    if metrics is not None:
+        # failure_stage: the script's code; the runner adds its own cases.
+        row["failure_stage"] = metrics.get("failure_stage") or ""
+    if timed_out:
+        row["failure_stage"] = "timeout"
+    elif metrics is None:
+        row["failure_stage"] = "crash" if return_code != 0 else "no_metrics"
+    row.update({f"search_{k}": search.get(k) for k in SEARCH_STATS_KEYS})
+    for phase in BASE_MOTION_PHASES:
+        report = motion.get(phase, {})
+        row.update({f"motion_{phase}_{k}": report.get(k) for k in BASE_MOTION_KEYS})
+    row.update({
+        "run_id": options.run_id or log_path.stem,
         "method": method,
         "smoke": condition.smoke,
         "blur_mode": condition.mode,
@@ -192,76 +304,220 @@ def _run_one(
         "phone_x": phone[0],
         "phone_y": phone[1],
         "phone_yaw_deg": phone[2],
+        "random_start": options.random_start,
+        "steps": steps,
         "detected": bool(detected),
         "success": success and return_code == 0 and not timed_out,
-        "time_to_grasp_s": time_to_grasp_s,
-        "viewpoints_visited": viewpoints_visited,
+        "time_to_grasp_s": metrics["time_to_grasp_s"] if metrics is not None else None,
+        "viewpoints_visited": metrics["viewpoints_visited"] if metrics is not None else None,
         "wall_time_s": wall_time_s,
         "return_code": return_code,
         "timed_out": timed_out,
         "failure_reason": failure_reason,
         "log_file": str(log_path),
-    }
+        "raw_log": str(raw_log),
+        "raw_log_ok": raw_log.exists(),
+    })
+    if not row["success"] and metrics is not None and metrics.get("success"):
+        row["failure_stage"] = row.get("failure_stage") or "exit_status"
+    return row
+
+
+# ------------------------------------------------------------------ summary
+def _num(rows, key):
+    out = []
+    for row in rows:
+        v = row.get(key)
+        if v is None or v == "":
+            continue
+        try:
+            out.append(float(v))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _truthy(v) -> bool:
+    return v is True or (isinstance(v, str) and v.strip().lower() == "true") or v == 1
+
+
+def _mean(values):
+    return float(np.mean(values)) if values else ""
+
+
+def _median(values):
+    return float(np.median(values)) if values else ""
+
+
+SUMMARY_COLUMNS = (
+    "method", "smoke", "blur_mode", "sigma", "kernel_size", "trials",
+    "detections", "detection_rate", "successes", "success_rate",
+    "successes_lift_only", "success_lift_only_rate", "collision_free",
+    "collision_free_rate", "mean_time_to_grasp_s_successes",
+    "median_time_to_grasp_s_successes", "mean_looks", "mean_detection_look",
+    "mean_detection_time_s", "mean_coverage_before_detection",
+    "mean_coverage_belief_weighted", "mean_coverage_soft",
+    "mean_voxel_known_fraction", "mean_failed_plans", "mean_partial_sightings",
+    "mean_turns_before_look", "timeouts", "crashes", "mean_wall_time_s",
+)
 
 
 def _write_summary(rows: list[dict], path: Path) -> None:
     groups: dict[tuple, list[dict]] = {}
     for row in rows:
-        key = (row["method"], float(row.get("smoke", 0.0)), row["blur_mode"],
+        key = (row["method"], float(row.get("smoke", 0.0) or 0.0), row["blur_mode"],
                row["sigma"], row["kernel_size"])
         groups.setdefault(key, []).append(row)
 
-    fieldnames = [
-        "method",
-        "smoke",
-        "blur_mode",
-        "sigma",
-        "kernel_size",
-        "trials",
-        "detections",
-        "successes",
-        "success_rate",
-        "mean_time_to_grasp_s_successes",
-        "mean_wall_time_s",
-    ]
     with path.open("w", newline="", encoding="utf-8") as file:
-        writer = csv.DictWriter(file, fieldnames=fieldnames)
+        writer = csv.DictWriter(file, fieldnames=SUMMARY_COLUMNS)
         writer.writeheader()
         for (method, smoke, mode, sigma, kernel_size), group in sorted(groups.items()):
+            n = len(group)
+            successes = [r for r in group if _truthy(r.get("success"))]
             successful_times = [
-                row["time_to_grasp_s"]
-                for row in group
-                if row["success"] and row["time_to_grasp_s"] is not None
+                float(r["time_to_grasp_s"]) for r in successes
+                if r.get("time_to_grasp_s") not in (None, "")
             ]
-            writer.writerow(
-                {
-                    "method": method,
-                    "smoke": smoke,
-                    "blur_mode": mode,
-                    "sigma": sigma,
-                    "kernel_size": kernel_size,
-                    "trials": len(group),
-                    "detections": sum(row["detected"] for row in group),
-                    "successes": sum(row["success"] for row in group),
-                    "success_rate": sum(row["success"] for row in group) / len(group),
-                    "mean_time_to_grasp_s_successes": (
-                        float(np.mean(successful_times)) if successful_times else ""
-                    ),
-                    "mean_wall_time_s": float(
-                        np.mean([row["wall_time_s"] for row in group])
-                    ),
-                }
-            )
+            detected = [r for r in group if _truthy(r.get("detected"))]
+            lift_only = sum(_truthy(r.get("success_lift_only")) for r in group)
+            coll_known = [r for r in group if r.get("collision_free") not in (None, "")]
+            coll_free = sum(_truthy(r.get("collision_free")) for r in coll_known)
+            writer.writerow({
+                "method": method, "smoke": smoke, "blur_mode": mode, "sigma": sigma,
+                "kernel_size": kernel_size, "trials": n,
+                "detections": len(detected), "detection_rate": len(detected) / n,
+                "successes": len(successes), "success_rate": len(successes) / n,
+                "successes_lift_only": lift_only, "success_lift_only_rate": lift_only / n,
+                "collision_free": coll_free,
+                "collision_free_rate": coll_free / len(coll_known) if coll_known else "",
+                "mean_time_to_grasp_s_successes": _mean(successful_times),
+                "median_time_to_grasp_s_successes": _median(successful_times),
+                "mean_looks": _mean(_num(group, "looks")),
+                "mean_detection_look": _mean(_num(detected, "detection_look")),
+                "mean_detection_time_s": _mean(_num(detected, "detection_time_s")),
+                "mean_coverage_before_detection": _mean(_num(group, "coverage_before_detection")),
+                "mean_coverage_belief_weighted": _mean(_num(group, "coverage_belief_weighted")),
+                "mean_coverage_soft": _mean(_num(group, "coverage_soft")),
+                "mean_voxel_known_fraction": _mean(_num(group, "voxel_known_fraction")),
+                "mean_failed_plans": _mean(_num(group, "failed_plans")),
+                "mean_partial_sightings": _mean(_num(group, "partial_sightings")),
+                "mean_turns_before_look": _mean(_num(group, "turns_before_look")),
+                "timeouts": sum(_truthy(r.get("timed_out")) for r in group),
+                "crashes": sum(r.get("failure_stage") == "crash" for r in group),
+                "mean_wall_time_s": _mean(_num(group, "wall_time_s")),
+            })
+
+
+def _write_failures(rows: list[dict], path: Path) -> None:
+    """Count of each failure_stage per method and condition (success rows
+    count as "success")."""
+    counts: dict[tuple, int] = {}
+    for row in rows:
+        stage = "success" if _truthy(row.get("success")) else (row.get("failure_stage") or "unknown")
+        key = (row["method"], float(row.get("smoke", 0.0) or 0.0), row["blur_mode"],
+               row["sigma"], stage)
+        counts[key] = counts.get(key, 0) + 1
+    with path.open("w", newline="", encoding="utf-8") as file:
+        writer = csv.writer(file)
+        writer.writerow(["method", "smoke", "blur_mode", "sigma", "outcome", "count"])
+        for key in sorted(counts):
+            writer.writerow([*key, counts[key]])
+
+
+def check_pairing(rows: list[dict]) -> list[str]:
+    """Problems with the paired design: for each condition and seed, every
+    method must have had the same start pose, phone pose and red-pixel
+    threshold (from the logged metrics; rows without them are skipped)."""
+    groups: dict[tuple, list[dict]] = {}
+    for row in rows:
+        key = (float(row.get("smoke", 0.0) or 0.0), row["blur_mode"], row["sigma"], row["seed"])
+        groups.setdefault(key, []).append(row)
+    problems = []
+    fields = ("start_x", "start_y", "start_yaw_deg", "phone_x", "phone_y", "phone_yaw_deg",
+              "threshold_px")
+    for key, group in sorted(groups.items(), key=lambda kv: str(kv[0])):
+        for f in fields:
+            values = {round(float(r[f]), 6) for r in group if r.get(f) not in (None, "")}
+            if len(values) > 1:
+                problems.append(f"condition {key}: {f} differs across methods: {sorted(values)}")
+    # A seed's start pose must also be the same in every condition.
+    by_seed: dict = {}
+    for row in rows:
+        if row.get("start_x") in (None, ""):
+            continue
+        by_seed.setdefault(row["seed"], set()).add(
+            (round(float(row["start_x"]), 6), round(float(row["start_y"]), 6),
+             round(float(row["start_yaw_deg"]), 6)))
+    for seed, starts in sorted(by_seed.items()):
+        if len(starts) > 1:
+            problems.append(f"seed {seed}: start pose differs across conditions: {sorted(starts)}")
+    return problems
+
+
+# ---------------------------------------------------------------- manifest
+def _git(*args) -> str | None:
+    try:
+        out = subprocess.run(["git", "-c", "safe.directory=*", *args], cwd=REPO_ROOT,
+                             capture_output=True, text=True, timeout=20, check=True)
+        return out.stdout.rstrip("\n")
+    except Exception:  # noqa: BLE001 - no git: record None
+        return None
+
+
+def _sha256(path: Path) -> str | None:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def build_manifest(args, conditions, seeds, total_runs) -> dict:
+    status = _git("status", "--porcelain")
+    return {
+        "created": datetime.now().isoformat(timespec="seconds"),
+        "git_commit": _git("rev-parse", "HEAD"),
+        "git_branch": _git("rev-parse", "--abbrev-ref", "HEAD"),
+        "git_dirty_files": None if status is None else [l[3:] for l in status.splitlines()],
+        "argv": sys.argv[1:],
+        "args": {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()},
+        "calibration_file": str(CALIBRATION_FILE.relative_to(REPO_ROOT)),
+        "calibration_sha256": _sha256(CALIBRATION_FILE),
+        "python": sys.version.split()[0],
+        "platform": platform.platform(),
+        "conditions": [vars(c) for c in conditions],
+        "seeds": list(seeds),
+        "methods": list(args.methods),
+        "total_runs": total_runs,
+        "csv_columns": list(TRIAL_COLUMNS),
+    }
+
+
+def _write_json(path: Path, data: dict) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=1, default=str), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _make_filmstrip(camera_dir: Path, raw_log: Path, out: Path) -> None:
+    try:
+        from wimp.filmstrip import make_filmstrip
+
+        looks = None
+        if raw_log.exists():
+            looks = json.loads(raw_log.read_text()).get("looks")
+        make_filmstrip(str(camera_dir), looks=looks, out=str(out))
+    except Exception as exc:  # noqa: BLE001 - a filmstrip is never worth a failed batch
+        print(f"WARNING: filmstrip for {camera_dir} failed: {exc}", flush=True)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--trials", type=int, default=50)
+    parser.add_argument("--trials", type=int, default=50, help="seeds per condition")
     parser.add_argument("--seed", type=int, default=0, help="first paired trial seed")
-    # Same as wimp.search_loop.DEFAULT_SEARCH_STEPS (D-031; not imported here
-    # to keep the runner free of Drake imports).
-    parser.add_argument("--steps", type=int, default=30, help="search-step limit per run")
-    parser.add_argument("--timeout-s", type=float, default=900.0)
+    parser.add_argument("--steps", type=int, default=DEFAULT_STEPS,
+                        help="search-step (look) limit per run (default 60, D-032.1)")
+    parser.add_argument("--timeout-s", type=float, default=1200.0)
     parser.add_argument(
         "--experiment", choices=EXPERIMENTS, default="smoke",
         help="smoke: the D-029 smoke levels (default); blur: the E-9 blur proxies",
@@ -284,6 +540,14 @@ def main() -> None:
         default=list(METHOD_MODULES),
     )
     parser.add_argument("--no-clear-baseline", action="store_true")
+    parser.add_argument("--fixed-start", action="store_true",
+                        help="start every run at the fixed default pose (-3.5, 0, 0) "
+                             "instead of the paired random start (D-032.4)")
+    parser.add_argument("--no-arrays", action="store_true",
+                        help="skip the per-run .npz (beliefs and observed cells per look)")
+    parser.add_argument("--filmstrips", action="store_true",
+                        help="save every run's search-camera images and a filmstrip "
+                             "(about 0.1 MB per look)")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument(
         "--workers",
@@ -294,7 +558,7 @@ def main() -> None:
     parser.add_argument(
         "--output-dir",
         default=os.path.join(
-            "outputs", "adding_noise", datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+            "outputs", "trials", datetime.now().strftime("%Y%m%d-%H%M%S")
         ),
     )
     args = parser.parse_args()
@@ -304,6 +568,8 @@ def main() -> None:
         parser.error("--timeout-s must be positive")
     if args.workers <= 0:
         parser.error("--workers must be positive")
+    if args.steps <= 0:
+        parser.error("--steps must be positive")
     blur_flags = [flag for flag, value in (
         ("--modes", args.modes), ("--sigmas", args.sigmas),
         ("--kernel-size", args.kernel_size),
@@ -328,10 +594,12 @@ def main() -> None:
         parser.error(str(error))
 
     total_runs = len(conditions) * args.trials * len(args.methods)
+    seeds = [args.seed + t for t in range(args.trials)]
     print(
         f"Experiment: {args.trials} paired trials x {len(args.methods)} methods "
         f"x {len(conditions)} conditions = {total_runs} runs "
-        f"(workers={args.workers})",
+        f"(workers={args.workers}, steps={args.steps}, "
+        f"start={'fixed' if args.fixed_start else 'paired random'})",
         flush=True,
     )
     if args.dry_run:
@@ -344,35 +612,18 @@ def main() -> None:
 
     output_dir = Path(args.output_dir)
     logs_dir = output_dir / "logs"
+    raw_dir = output_dir / "raw"
     output_dir.mkdir(parents=True, exist_ok=True)
     trials_path = output_dir / "trials.csv"
     if trials_path.exists():
         parser.error(f"trial output already exists: {trials_path}")
     logs_dir.mkdir(parents=True, exist_ok=True)
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    manifest = build_manifest(args, conditions, seeds, total_runs)
+    manifest_path = output_dir / "manifest.json"
+    _write_json(manifest_path, manifest)
 
     rows = []
-    fieldnames = [
-        "method",
-        "smoke",
-        "blur_mode",
-        "sigma",
-        "kernel_size",
-        "trial",
-        "seed",
-        "phone_x",
-        "phone_y",
-        "phone_yaw_deg",
-        "detected",
-        "success",
-        "time_to_grasp_s",
-        "viewpoints_visited",
-        "wall_time_s",
-        "return_code",
-        "timed_out",
-        "failure_reason",
-        "log_file",
-    ]
-
     jobs = []
     run_number = 0
     for condition in conditions:
@@ -381,11 +632,17 @@ def main() -> None:
             phone = _phone_pose_for_seed(seed)
             for method in args.methods:
                 run_number += 1
-                log_path = logs_dir / (
-                    f"{run_number:04d}_{method}_smoke{condition.smoke:g}_"
-                    f"{condition.mode}_s{condition.sigma:g}_t{trial:03d}.log"
+                run_id = (f"{run_number:04d}_{method}_smoke{condition.smoke:g}_"
+                          f"{condition.mode}_s{condition.sigma:g}_seed{seed:03d}")
+                options = RunOptions(
+                    random_start=not args.fixed_start,
+                    raw_log=raw_dir / f"{run_id}.json",
+                    arrays=not args.no_arrays,
+                    camera_dir=(output_dir / "camera" / run_id) if args.filmstrips else None,
+                    run_id=run_id,
                 )
-                jobs.append((method, condition, trial, seed, phone, log_path))
+                jobs.append((method, condition, trial, seed, phone, logs_dir / f"{run_id}.log",
+                             options))
 
     def _record_row(completed_idx: int, row: dict, writer, file) -> None:
         rows.append(row)
@@ -393,58 +650,69 @@ def main() -> None:
         file.flush()
         print(
             f"[{completed_idx}/{total_runs}] {row['method']} "
-            f"smoke={row.get('smoke', 0.0):g} "
+            f"smoke={float(row.get('smoke', 0.0) or 0.0):g} "
             f"{row['blur_mode']} sigma={row['sigma']:g} "
-            f"trial={row['trial']}/{args.trials}: "
+            f"trial={row['trial']}/{args.trials} seed={row.get('seed')}: "
             f"{'SUCCESS' if row['success'] else 'FAILURE'} "
             f"detected={row['detected']} "
-            f"t_grasp={row['time_to_grasp_s']}",
+            f"look={row.get('detection_look')} "
+            f"collision_free={row.get('collision_free')} "
+            f"t_grasp={row.get('time_to_grasp_s')} "
+            f"{row.get('failure_stage') or ''}",
             flush=True,
         )
         _write_summary(rows, output_dir / "summary.csv")
+        _write_failures(rows, output_dir / "failures.csv")
+
+    def _after(row, options):
+        if options.camera_dir is not None:
+            _make_filmstrip(options.camera_dir, Path(row["raw_log"]),
+                            output_dir / "filmstrips" / f"{options.run_id}.png")
+        return row
 
     completed = 0
+    started = time.time()
     with trials_path.open("w", newline="", encoding="utf-8") as file:
-        writer = csv.DictWriter(file, fieldnames=fieldnames)
+        writer = csv.DictWriter(file, fieldnames=TRIAL_COLUMNS, extrasaction="ignore")
         writer.writeheader()
         file.flush()
 
         if args.workers == 1:
-            for method, condition, trial, seed, phone, log_path in jobs:
-                row = _run_one(
-                    method,
-                    condition,
-                    trial,
-                    seed,
-                    phone,
-                    args.steps,
-                    args.timeout_s,
-                    log_path,
-                )
+            for method, condition, trial, seed, phone, log_path, options in jobs:
+                row = _run_one(method, condition, trial, seed, phone, args.steps,
+                               args.timeout_s, log_path, options)
                 completed += 1
-                _record_row(completed, row, writer, file)
+                _record_row(completed, _after(row, options), writer, file)
         else:
             with ProcessPoolExecutor(max_workers=args.workers) as pool:
-                futures = [
-                    pool.submit(
-                        _run_one,
-                        method,
-                        condition,
-                        trial,
-                        seed,
-                        phone,
-                        args.steps,
-                        args.timeout_s,
-                        log_path,
-                    )
-                    for method, condition, trial, seed, phone, log_path in jobs
-                ]
+                futures = {
+                    pool.submit(_run_one, method, condition, trial, seed, phone,
+                                args.steps, args.timeout_s, log_path, options): options
+                    for method, condition, trial, seed, phone, log_path, options in jobs
+                }
                 for future in as_completed(futures):
                     completed += 1
-                    _record_row(completed, future.result(), writer, file)
+                    _record_row(completed, _after(future.result(), futures[future]),
+                                writer, file)
 
+    problems = check_pairing(rows)
+    for p in problems:
+        print(f"WARNING (pairing): {p}", flush=True)
+    manifest.update(
+        finished=datetime.now().isoformat(timespec="seconds"),
+        wall_time_s=round(time.time() - started, 1),
+        runs_completed=len(rows),
+        rows_with_metrics=sum(r.get("phone_detected") is not None for r in rows),
+        raw_logs_ok=sum(bool(r.get("raw_log_ok")) for r in rows),
+        pairing_ok=not problems,
+        pairing_problems=problems,
+    )
+    _write_json(manifest_path, manifest)
     print(f"Trial data: {trials_path}")
-    print(f"Summary: {output_dir / 'summary.csv'}")
+    print(f"Summary: {output_dir / 'summary.csv'} (failures: {output_dir / 'failures.csv'})")
+    print(f"Raw logs: {raw_dir} ({manifest['raw_logs_ok']}/{len(rows)}); "
+          f"manifest: {manifest_path} (pairing_ok={manifest['pairing_ok']})")
+
 
 if __name__ == "__main__":
     main()

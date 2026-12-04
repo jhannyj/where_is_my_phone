@@ -1027,7 +1027,7 @@ miss) is still there, about five times weaker; see the options above.
 Logs: the agent's scratchpad (`before/`, `after/`, `d023_stall.log`,
 `d023_d024_stall.log`), not committed.
 
-## D-025 "Fraction of room explored before detection" metric ⏳ (decided 2026-12-03, not implemented)
+## D-025 "Fraction of room explored before detection" metric ✅ (decided 2026-12-03, implemented 2026-12-04)
 
 | Option | Pros | Cons |
 |---|---|---|
@@ -1040,7 +1040,50 @@ trial: belief-weighted coverage, a per-viewpoint coverage curve, and the
 voxel known-fraction (once D-023 is in). More data now, trimmed for the
 presentation later.
 
-## D-026 Trial success requires no collision over the whole run ⏳ (decided 2026-12-03, not implemented)
+**Implementation (agent 5, 2026-12-04; `wimp/trial_log.py`, evaluation
+only: nothing here feeds back into the search).** N = the D-019 surface
+cells in the NBV cache (10,415 cells: every cell inside some candidate
+view's frustum within camera range). Looks j = 1..L; k = the detecting look
+(k = L + 1 if never detected).
+
+- Look j **observes** cell c if c is in the planning frustum at the pose
+  actually reached (90° × 60°, 0.3–5 m, `frustum_range_matrix`) and the
+  rendered depth image reached it (the D-023 test with the D-031 3 × 3
+  pixel window, `cells_reached_by_depth`; smoke dropouts never count).
+  Same test as the belief update uses.
+- Look j **covers** c if it observes c and the trial's calibrated detection
+  probability at that distance is ≥ 0.5 (`COVERAGE_MIN_P`; D-024 model of
+  the trial's smoke level, i.e. c is within the model's 50 % distance:
+  2.28 / 1.88 / 1.36 / 1.23 m at smoke 0 / 0.3 / 0.6 / 0.9).
+  *Provisional, needs team confirmation.* Alternatives: any p > 0 (only
+  "in view and not occluded"; then the range does not depend on smoke), a
+  different threshold, or only the soft version below.
+- **`coverage_before_detection`** (headline) = |cells covered by looks
+  1..k−1| / N (0 if the first look detects). `coverage_at_detection` also
+  counts look k.
+- **`coverage_belief_weighted`** = Σ b0(c) over the same covered cells, with
+  b0 the belief the method used to choose its first view (uniform for
+  vision-only; after the first audio update for audio-visual).
+  *Provisional.* Alternative: weight by each look's own belief before the
+  look (rewards looking where the method believed, at every step).
+- **`coverage_soft`** = (1/N) Σ_c [1 − Π_{j<k} (1 − p_j(c)·o_j(c))]: the
+  expected share of cells where a phone would have been detected by the
+  looks so far (p_j calibrated detection probability, o_j observed flag).
+  No threshold.
+- **`voxel_known_fraction`** = share of the room-interior voxels (x, y in
+  [−5, 5], z in [0, 2.5] m, 0.1 m voxels; `SearchVoxelMap.room_counts`)
+  that are free or occupied after looks 1..k−1. Voxels inside furniture
+  and above the camera's reach stay unknown, so 1.0 is not reachable.
+  *Provisional* (bounds). Alternative: only voxels below 1.2 m, or a
+  reachable-space denominator.
+- Per look (raw log): the same four quantities after that look, so the
+  coverage curve can be plotted; the `.npz` keeps the belief before every
+  look and the observed cells and distances, so any other definition can
+  be recomputed without re-running.
+
+Pilot numbers: see D-032 ("Pilot").
+
+## D-026 Trial success requires no collision over the whole run ✅ (decided 2026-12-03, implemented 2026-12-04)
 
 **Context:** success is currently "lifted ≥ 10 cm and phone within 3 cm of
 the pads"; collisions are not checked. The proposal says "without
@@ -1055,6 +1098,45 @@ collision".
 **Decision (Jhanny):** whole run. Log `collision_free`, the first colliding
 body pair and the phase as their own fields. Keep the old lift-only result
 as a separate field, so both success rates can be reported.
+
+**Implementation (agent 5, 2026-12-04; `wimp/sim.py` `ContactMonitor`,
+`wimp/fetch_trial.py` `simulate_and_score`).**
+
+- **Method:** the whole executed timeline (search motion, approach,
+  inspection, parking, grasp, lift) is simulated once from t = 0 in the
+  same Drake MultibodyPlant (1 ms steps). A small LeafSystem reads the
+  plant's contact results at every plant step (point-pair and hydroelastic
+  contacts) and maps each contact to its two bodies' model instances:
+  *robot* (mobile_base, iiwa, zed camera), *gripper* (wsg), *phone*, or
+  *env* (room, walls, furniture: everything else).
+- **Rules (`classify_contact`):** robot or gripper vs env → collision;
+  robot (non-gripper) vs phone → collision; gripper vs phone → allowed
+  ("grasp") only in the grasp and lift phases, a collision before that (a
+  bump while driving or inspecting); phone vs env (phone on its table) →
+  ignored (no robot body); robot vs robot → logged as self-contact, not a
+  collision. Any contact counts, however brief or light.
+  *Provisional, needs team confirmation:* (a) the "grasp" phase starts when
+  the base is parked (pre-grasp descent included); alternative: only from
+  gripper closing. (b) No force or duration threshold; alternative: ignore
+  contacts below ~1 N or shorter than ~10 ms if the pilot shows physics
+  grazes. (c) Self-contacts are not failures.
+- **Phases:** search (0 → end of search motion), approach (→ inspection
+  pose), inspect (wrist-camera look), park (→ parked), grasp (→ lift
+  start), lift (→ end), from the executed timeline (`FetchTimeline.phases`).
+- **Fields:** `success` = lifted ≥ 10 cm AND within 3 cm of the pads AND
+  `collision_free`; `success_lift_only` = the old criterion;
+  `first_collision_pair` / `_phase` / `_time_s`, `collision_pairs`,
+  `collision_steps`, `self_contact_steps`, `gripper_phone_contact`,
+  `phone_moved_before_grasp_cm`; every pair (class, phase, first/last time,
+  steps, max depth, max force) in the raw log, and printed as
+  `CONTACTS (D-026)` / `contact ...` lines.
+- **Agent 3's concern fixed:** `visual_fetch` used to simulate to the
+  parking time and then put the phone back at its settled pose, which
+  would hide a bump (the audio-visual script never did). Both now simulate
+  the phone untouched from start to end.
+- Tests: forced base-into-coffee-table contact is flagged; the phone
+  resting on the table is ignored; the classification table
+  (`tests/test_trial_logging.py`).
 
 ## D-027 Test environments: procedurally randomized room layouts ⏳ (decided 2026-12-03, not implemented)
 
@@ -1594,12 +1676,135 @@ comparison. Logs: the agent's scratchpad (`agent4c/batch/`, pre-fix run in
   (c) the D-024 option (a) "approach on any red": after a partial
   sighting, go to a view within ~1 m of the red pixels (a rule outside
   D-020). Suggested: (b) for data collection, reported with (a)'s numbers
-  as the step-limited success rate (E-20).
+  as the step-limited success rate (E-20). *Decided in D-032.1 (60 looks,
+  cut later).*
 - *Look at the pose actually reached.* A step that cannot reach its view
   in one move (≤ 1.8 m) looks from the intermediate pose, facing the
   driving direction (D-020 as implemented). Seed 2 (0.6) spent its last
   look that way. Options: keep; or turn to the chosen view's heading before
-  looking when the move stops short.
+  looking when the move stops short. *Decided in D-032.2 (turn).*
+
+## D-032 Trial protocol details before data collection ✅ (decided and implemented 2026-12-04)
+
+Decided by Jhanny after agent 4c:
+
+1. **Search budget: high cap, cut later.** Run every trial with a generous
+   cap (60 looks) and log the look number and time of detection, so
+   success vs. search budget can be plotted and cut at any limit (30, 45,
+   60) without re-running. Rejected: keep 30 (fixed, fastest); a
+   simulated-time budget (one more parameter to justify).
+2. **Turn to the view's heading before looking** when a move stops short of
+   its chosen view (skid-steer can always turn in place). Rejected: look in
+   the driving direction.
+3. **Camera stand-ins stay inside the gripper for now** (K-6); stated as a
+   limitation. Moving the search camera would mean re-running the
+   calibration, and the real mount belongs to the robot description.
+4. **Random start pose per seed, paired across methods**: each seed draws a
+   collision-free (x, y, heading); both methods use the same start for the
+   same seed. Chosen as the recommended default (Jhanny asked only who would
+   do it); revisit at agent 5's review if a fixed set of starts is preferred.
+
+**Implementation (agent 5, 2026-12-04).**
+
+1. `DEFAULT_SEARCH_STEPS = 60` (`wimp/search_loop.py`) and `run_trials
+   --steps` default 60. Every run logs `detection_look` (1-based look
+   index) and `detection_time_s` (simulated time of the detecting look on
+   the executed timeline). Cutting at a smaller budget B later: a run
+   counts as detected within B iff `detection_look ≤ B`. Note: looks take
+   0 s on the executed timeline (the planner's `LOOK_TIME` = 1 s is only in
+   view scoring), so time-to-grasp has no dwell time per look (open item
+   below).
+2. `turn_in_place` (`wimp/search_loop.py`): after every move, if the
+   reached heading differs from the chosen view's heading by more than
+   1e-3 rad, turn in place to it before the look; shorter direction first,
+   then the other; the sweep is collision-checked every 0.06 rad with the
+   arm stowed (the planning scene's padding, as every base motion) and timed
+   like every skid-steer primitive (peak W_MAX = 0.8 rad/s; yaw continuous,
+   checked by `BASE_MOTION`). *Provisional:* if both directions are
+   blocked (or with the car planner, which cannot turn in place), the robot
+   looks from where it stopped (`turns_blocked`); alternatives: ban the
+   view, or move to a nearby free pose first. Logged: `turns_before_look`,
+   `turns_blocked`, `turn_yaw_rad`, per-look `turn_status`, `Step NN
+   (turn)` lines.
+3. Unchanged (K-6).
+4. `random_start_pose` (`wimp/fetch_trial.py`): x, y uniform in [−5, 5] m,
+   heading uniform in [−π, π), redrawn until the robot (arm stowed) is
+   collision-free in the planning scene; random stream
+   `np.random.default_rng([41, seed])`, so it depends only on the seed, not
+   on the method, smoke level, or any other random draw. `--random-start`
+   in both fetch scripts (`--start X Y YAW_DEG` for a given pose; neither =
+   the old fixed (−3.5, 0, 0)); `run_trials` passes `--random-start` by
+   default (`--fixed-start` to turn it off) and checks after the batch that
+   start, phone and threshold are identical across methods per seed and
+   condition, and the start across conditions (`pairing_ok` in the
+   manifest). The simulation now starts the robot where the base
+   trajectory starts. *Provisional:* no minimum clearance or minimum
+   distance to the phone (a start can be right next to the coffee table;
+   `start_phone_distance_m` is logged so such trials can be cut later);
+   alternatives: a minimum distance (e.g. 2 m), or a fixed list of starts.
+
+**Logging for data collection (Jhanny's brief to agent 5).** Every run
+prints one `TRIAL_METRICS` line, also when it fails (`failure_stage`,
+`failure_reason`), with identity (method, smoke, seed, start, phone true
+and estimated pose and error, threshold), search (looks, failed plans,
+partial sightings, stop reason, detection look / time, D-025 metrics,
+final belief), D-026 fields, per-phase simulated time, base-motion
+summary and wall time. `--trial-log` writes the raw per-trial log (schema
+`wimp-trial-log/1`, `wimp/trial_log.py`). `run_trials` writes one batch
+folder (manifest, `trials.csv` with every metric + `search_*` +
+`motion_*`, `summary.csv`, `failures.csv`, `logs/`, `raw/`), see README.
+
+**Pilot (agent 5, 2026-12-04):** `run_trials --trials 3 --workers 4`
+(seeds 0–2 × smoke 0 / 0.3 / 0.6 / 0.9 × both methods = 24 runs, coffee-
+table phone poses drawn per seed, paired random starts, 60-look cap),
+commit 60a7a33 + uncommitted changes. 247 s wall for the batch (31–49 s per
+run). Every run has a CSV row and a raw log (24 / 24, `.npz` 0.04–0.25 MB);
+pairing check passed (same start, phone and threshold per seed).
+
+| method | smoke | success | lift-only | collision-free | detected | mean t-grasp (s) | mean looks | coverage before det. | belief-weighted | soft | voxel known |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| audio-visual | 0 | 3/3 | 3/3 | 3/3 | 3/3 | 43.3 | 3.0 | 0.044 | 0.264 | 0.043 | 0.061 |
+| audio-visual | 0.3 | 3/3 | 3/3 | 3/3 | 3/3 | 46.2 | 3.7 | 0.038 | 0.118 | 0.036 | 0.056 |
+| audio-visual | 0.6 | 3/3 | 3/3 | 3/3 | 3/3 | 53.7 | 4.0 | 0.009 | 0.011 | 0.013 | 0.053 |
+| audio-visual | 0.9 | 3/3 | 3/3 | 3/3 | 3/3 | 58.4 | 4.3 | 0.005 | 0.008 | 0.009 | 0.035 |
+| vision-only | 0 | 3/3 | 3/3 | 3/3 | 3/3 | 44.9 | 6.0 | 0.093 | 0.093 | 0.096 | 0.132 |
+| vision-only | 0.3 | 3/3 | 3/3 | 3/3 | 3/3 | 71.5 | 11.0 | 0.106 | 0.106 | 0.104 | 0.124 |
+| vision-only | 0.6 | 3/3 | 3/3 | 3/3 | 3/3 | 72.9 | 12.7 | 0.030 | 0.030 | 0.045 | 0.126 |
+| vision-only | 0.9 | 3/3 | 3/3 | 3/3 | 3/3 | 60.2 | 9.0 | 0.010 | 0.010 | 0.019 | 0.073 |
+
+No failures, so no failure stages to report; no collision, no
+self-contact, the phone never moved before the grasp (< 0.001 cm), no
+failed plans or capped steps. Turns before a look: 0–6 per run (never
+blocked). Wrist-camera phone estimate error 1–4 mm, yaw ≤ 1.3°. Three
+phone poses on one table: this checks the logging, not the comparison.
+What the pilot shows about the metrics:
+- *Coverage depends on the smoke level by construction* (the 0.5 detection
+  distance shrinks from 2.28 to 1.23 m), so it compares methods within a
+  level, not across levels. If the team wants a smoke-independent
+  "explored" number, the raw logs have `n_observed` per look and the
+  `.npz` the observed cells and distances, so "observed (any p > 0)"
+  coverage can be computed without re-running.
+- Belief-weighted coverage favours audio-visual as expected (0.26 vs 0.04
+  unweighted at smoke 0).
+- `t_lift_s` is always 4 s (fixed lift duration).
+Batch folder `outputs/trials/pilot_agent5/` (gitignored).
+
+**Failure-path verification (2026-12-04).** A separate parallel run at
+smoke 0.9 gave each method one look on seed 0. Both reached the search
+limit and produced a `not_detected` CSV row, a raw log and arrays with one
+look, and a filmstrip (`outputs/trials/phase5_failure_check/`). A run with
+uncalibrated smoke 0.1 failed before search and still produced a CSV row
+and a raw JSON log (`outputs/trials/phase5_setup_failure_check/`). The
+manifest counts structured results even when a run fails before it looks.
+
+**Open items after the implementation (need a team decision, not bugs):**
+- *Looks take 0 s on the executed timeline.* View scoring charges
+  `LOOK_TIME` = 1 s per look (D-020), but the simulated run has no dwell,
+  so time-to-grasp omits looking time. Options: add a 1 s hold per look to
+  the base timeline (time-to-grasp + 1 s × looks; vision-only pays more),
+  or keep and state it. Can be added after the fact from `looks`.
+- *Coverage threshold `COVERAGE_MIN_P` = 0.5* and the other provisional
+  choices above (D-025, D-026, D-032.2, D-032.4).
 
 ## Planned experiments (to revisit once real challenges show up)
 
@@ -1609,14 +1814,14 @@ an experiment, we should test alternatives when we hit real problems:
 **Status 2026-12-03:** only E-9 has a runner (`wimp/adding_noise/run_trials.py`;
 since D-029, 2026-12-04, its default is the main smoke-level comparison and E-9 is `--experiment blur`);
 no results are committed yet. All others are not started; E-5 waits on
-OPEN-1. Each run prints one `TRIAL_METRICS` line with `success`,
-`time_to_grasp_s`, `viewpoints_visited`, `phone_detected` (since D-031,
-`viewpoints_visited` counts actual looks), and one `SEARCH_STATS` line with
-`looks`, `failed_plans`, `capped_steps`, `partial_sightings`, `steps_limit`,
-`detected`, `stop_reason` (not yet collected by `run_trials`). Of the proposal's
-metrics, **"fraction of room explored before detection" is not logged**, and
-"lift without collision" is not checked separately (success = lifted ≥ 10 cm
-and phone within 3 cm of the pads).
+OPEN-1. *Update 2026-12-04 (agent 5, D-025, D-026, D-032):* every run
+prints one `TRIAL_METRICS` line, also on failure, with all of the
+proposal's metrics (success with the no-collision check, time-to-grasp,
+viewpoints, coverage before detection) plus `failure_stage`, detection look
+and time, and per-phase times; `run_trials` collects it together with
+`SEARCH_STATS` and `BASE_MOTION` into one CSV row per run and writes a raw
+per-look log per run, so most experiments below are a `run_trials` batch
+with different flags plus a pandas cut of `trials.csv`.
 
 - **E-1 Audio ablation (D-014):** audio used for search only vs. for search
   *and* base placement. Separates the two ways audio could help.
@@ -1718,7 +1923,9 @@ and phone within 3 cm of the pads).
   (`ZERO_SLOPE_MAX` 40 / m: smoke 0.6 and 0.9 sit on it); the search-step
   limit (30 for both methods; vision-only under smoke often runs out of
   steps, see D-031). Report detection rate, looks, failed plans and time
-  to detection per smoke level.
+  to detection per smoke level. *Step limit since D-032.1:* trials run with
+  60 looks and log `detection_look`, so the 30 / 45 / 60 cut is a filter on
+  `trials.csv`, no re-run needed.
 - **E-19 Smoke-aware vs smoke-unaware planner (D-024)** — *only with extra
   time*. The planner currently knows the trial's smoke level. Compare with a
   planner that always uses the clear-air model, to see how much that
@@ -1906,11 +2113,17 @@ Resolved: OPEN-3 → D-020, OPEN-6 → D-019.
   one phone pose with 15 runs, so it shows the bugs are gone, not how the
   methods compare.
 
-- **K-4 `run_trials` workers share Meshcat port 7000**; parallel runs crash
-  and are logged as failed trials (test suite finding). Must be fixed before
-  data collection. *Observation (D-031 batch, not a fix):* 30 fetch runs,
+- **K-4 `run_trials` workers share Meshcat port 7000** ✅ fixed 2026-12-04
+  (agent 5). Parallel runs crashed and were logged as failed trials (test
+  suite finding). *Observation (D-031 batch, not a fix):* 30 fetch runs,
   5 at a time in one container with `MESHCAT_PORT` unset, did not crash;
-  Drake moved each to the next free port (7000–7004).
+  Drake moved each to the next free port (7000–7004). **Fix:** trial runs
+  do not need a viewer: `run_trials` passes `--no-meshcat` to every run
+  (the fetch scripts then never call `start_meshcat`), and it also removes
+  `MESHCAT_PORT` from every run's environment, so even a run that did open
+  Meshcat would get a free port. The strict-xfail test
+  `test_concurrent_trials_do_not_share_a_fixed_meshcat_port` now passes
+  (marker removed), plus `test_run_one_passes_trial_flags_and_never_a_meshcat_port`.
 
 - **K-5 Near-clip artefact: red phone pixels with a depth of 0.1 m** ✅ fixed
   2026-12-04 (D-031). Seen in agent 4b's batch: three runs detected the

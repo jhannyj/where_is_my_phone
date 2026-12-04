@@ -130,10 +130,36 @@ y in [-0.55, 0.55] (the table top spans x 2.5–3.1, y −0.6–0.6, z = 0.45).
 ```sh
 python -m wimp.visual_fetch                      # method A (vision only)
 python -m wimp.audio_visual_fetch                # method B (audio + vision)
-python -m wimp.visual_fetch --steps 40           # search-step limit (default 30, both)
+python -m wimp.visual_fetch --steps 40           # search-step (look) limit (default 60, both; D-032.1)
 python -m wimp.visual_fetch --smoke 0.6          # smoke level 0 (default) .. 1 (D-029)
 python -m wimp.visual_fetch --car --radius 0.6   # car-like base instead of skid-steer
+python -m wimp.visual_fetch --random-start --seed 3     # start pose drawn from the seed (D-032.4)
+python -m wimp.visual_fetch --start 0 -3 90      # start at x, y (m), heading (deg)
+python -m wimp.visual_fetch --trial-log outputs/run.json  # raw per-look log (+ run.npz)
+python -m wimp.visual_fetch --camera-dir outputs/cam      # save look_NN.png + filmstrip.png
+python -m wimp.visual_fetch --no-meshcat         # no viewer (what run_trials uses)
 ```
+
+Without `--start` / `--random-start` the robot starts at (−3.5, 0, 0) as
+before. `--random-start` draws a collision-free (x, y, heading) from the
+seed alone, so both methods (and every smoke level) start at the same pose
+for the same seed. When a move stops short of the chosen view, the robot
+turns in place to the view's heading before looking (D-032.2; logged as
+`Step NN (turn)` lines; the car planner cannot turn in place and looks from
+where it stopped).
+
+Every run ends with one `TRIAL_METRICS {json}` line, **also when it
+fails** (search without detection, a planning failure, an exception):
+`failure_stage` (a short code: `not_detected`, `handoff`, `approach`,
+`inspection`, `wrist_camera`, `grasp_candidates`, `arm_plan`, `parking`,
+`not_lifted`, `collision`, `exception`) and `failure_reason` say why.
+`success` (D-026) = phone lifted ≥ 10 cm, within 3 cm of the pads at the end,
+**and** no robot–environment contact anywhere in the simulated run
+(`collision_free`; the first colliding body pair, phase and time are logged
+and printed as `CONTACTS (D-026)`); `success_lift_only` is the old
+criterion without the contact check. The full key list and the explored
+metrics (D-025: `coverage_before_detection` etc.) are documented in
+`wimp/trial_log.py`.
 
 Both run the same search loop (`wimp/search_loop.py`, D-031): greedy
 next-best view over the whole room, one look per step; method B only adds
@@ -191,24 +217,72 @@ Run the full paired experiment inside Docker:
 
 ```sh
 ./docker_run.sh python -m wimp.adding_noise.run_trials
+# a small pilot (24 runs, about 30 min with 4 workers):
+./docker_run.sh python -m wimp.adding_noise.run_trials --trials 3 --workers 4 \
+  --output-dir outputs/trials/pilot
 ```
 
 By default this runs **50 paired trials** for visual-only and audio-visual
-search on a shared set of coffee-table phone poses at the smoke levels
-`0`, `0.3`, `0.6` and `0.9` (400 fetch runs; `--smoke-levels` picks other
-levels). Results are saved incrementally under a timestamped
-`outputs/adding_noise/` folder:
+search at the smoke levels `0`, `0.3`, `0.6` and `0.9` (400 fetch runs;
+`--smoke-levels` picks other levels), each with a **60-look search budget**
+(D-032.1; `--steps`) and a **random start pose** (D-032.4; `--fixed-start`
+for the old fixed start). Trial *i* uses seed `--seed + i - 1` for every
+method and level; the seed fixes the phone pose (on the coffee table), the
+start pose and the red-pixel threshold, so the runs are paired (checked
+after the batch: `pairing_ok` in the manifest). Trial runs never open
+Meshcat (`--no-meshcat`, and `MESHCAT_PORT` is removed from their
+environment), so parallel workers cannot collide on a port (K-4).
 
-- `trials.csv`: one row per method, condition, and trial, including detection,
-  grasp/lift success, simulated time-to-grasp, viewpoint count, and wall time.
-- `summary.csv`: per-condition detection and success rates, plus mean
-  simulated time-to-grasp over successful trials.
-- `logs/`: full output from each run, including failure diagnostics.
+Everything goes into one batch folder, by default
+`outputs/trials/<date-time>/` (written as the runs finish, so a stopped
+batch keeps what it has):
+
+- `manifest.json`: git commit and dirty files, the arguments, the
+  calibration file's SHA-256, start / finish time, conditions, seeds, CSV
+  columns, and at the end the run counts and the pairing check.
+- `trials.csv`: one row per run. Runner columns (`run_id`, `method`,
+  `smoke`, `seed`, `phone_*`, `random_start`, `steps`, `detected`,
+  `success`, `return_code`, `timed_out`, `failure_reason`, `log_file`,
+  `raw_log`, ...), then **every `TRIAL_METRICS` key** (e.g.
+  `success_lift_only`, `collision_free`, `first_collision_pair`,
+  `failure_stage`, `detection_look`, `detection_time_s`,
+  `coverage_before_detection`, `voxel_known_fraction`, `phone_est_error_m`,
+  `t_search_s` … `t_lift_s`, `start_x/y/yaw_deg`, `threshold_px`), then
+  `search_*` (the `SEARCH_STATS` line) and `motion_search_*` /
+  `motion_all_*` (the `BASE_MOTION` lines). `failure_stage` also takes the
+  runner's own values `timeout`, `crash`, `no_metrics`.
+- `summary.csv`: per method and condition: detection, success,
+  lift-only success and collision-free rates, mean / median time-to-grasp
+  over successes, mean looks, detection look and time, coverage metrics,
+  voxel known-fraction, failed plans, timeouts and crashes.
+- `failures.csv`: per method and condition, the count of each outcome
+  (`success` or a `failure_stage`).
+- `logs/<run_id>.log`: the full output of each run.
+- `raw/<run_id>.json` (+ `.npz`): the raw per-trial log (schema
+  `wimp-trial-log/1`, documented in `wimp/trial_log.py`): one record per
+  look (pose, sim time, red pixels vs threshold, partial / detect, belief
+  entropy and max, belief mass at the true phone cell, coverage so far,
+  voxel known-fraction, the audio measurement for method B), capped steps,
+  search stats, base-motion reports, the executed timeline and phases,
+  every simulated contact pair, Phase-2 estimates, and the metrics. The
+  `.npz` holds the belief before every look and the cells each look
+  observed (with distances), so a different coverage definition can be
+  computed later without re-running (`--no-arrays` skips it; 0.04–0.25 MB
+  per run in the pilot, which had at most 22 looks).
+- With `--filmstrips` (off by default): `camera/<run_id>/look_NN.png` and
+  `filmstrips/<run_id>.png`, one labelled tile per look.
+
+To look at a batch: open `summary.csv` / `failures.csv`, or load
+`trials.csv` with pandas (`pd.read_csv(".../trials.csv")`); for one run,
+`raw/<run_id>.json` has the per-look curve. A filmstrip of any run saved
+with `--camera-dir` / `--show-camera` / `--filmstrips`:
+`python -m wimp.filmstrip DIR --trial-log RAW.json [--gif DIR/looks.gif]`.
 
 Use `--dry-run` to list the planned conditions without running them. The
 trial count, methods, search-step limit, and per-run timeout are
-configurable. A timeout is recorded as a non-successful trial, so inspect its
-log before interpreting condition success rates.
+configurable. A timeout is recorded as a non-successful trial
+(`failure_stage` `timeout`), so inspect its log before interpreting
+condition success rates.
 
 **Side experiment: Gaussian-blur proxies (E-9).** Before D-029, smoke was
 approximated by blurring the colour image, the depth image, or both. That
@@ -221,7 +295,7 @@ D-024 in `docs/DECISIONS.md`).
 ```sh
 ./docker_run.sh python -m wimp.adding_noise.run_trials --experiment blur \
   --trials 50 --modes color depth both --sigmas 0.5 1.0 1.5 \
-  --kernel-size 5 --steps 30
+  --kernel-size 5
 ```
 
 **The planner knows the trial's smoke level (D-024, D-030).** Each fetch run
@@ -340,6 +414,8 @@ Enter in the terminal to quit.
 | `wimp/perception/zed_detector.py` | Rendered RGB red-pixel detector using a virtual stand-in at the NBV camera pose. |
 | `wimp/calibrate_detection.py`, `data/calibration/` | D-024 / D-030: measures the detector's red-pixel counts and hit rate vs distance per smoke level and blur condition, and fits the planner's detection range and the belief update's count model; the fitted JSON is what the planner loads. |
 | `wimp/adding_noise/` | `smoke.py` (D-029 haze on both cameras), `blur.py` (E-9 blur proxy), `run_trials.py` (paired-trial experiment runner). |
+| `wimp/search_loop.py` | The search loop both methods share (D-031), with the turn before a look (D-032.2). |
+| `wimp/trial_log.py`, `wimp/fetch_trial.py`, `wimp/filmstrip.py` | Trial evaluation: `TRIAL_METRICS` keys, explored metrics (D-025) and raw log schema; start poses (D-032.4), contact-checked simulation and scoring (D-026); filmstrips of the search-camera images. |
 | `wimp/fetch_phone.py`, `wimp/drive_to_goal.py` | The demos above. |
 | `view_robot.py` | Robot model viewer. |
 | `tests/` | Unit tests. |

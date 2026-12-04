@@ -1,15 +1,25 @@
 """Physics simulation of the robot tracking joint-space reference
 trajectories (D-007: joint PD on every actuator, ideal gravity compensation
-for the robot). The phone and the furniture are simulated normally."""
+for the robot). The phone and the furniture are simulated normally.
+
+D-026: ``build_sim(..., monitor_contacts=True)`` adds a ContactMonitor that
+reads the plant's contact results at every plant step (1 ms) and records
+every contact between the robot and anything else (see classify_contact).
+"""
 
 import copy
-from typing import Sequence
+from typing import Optional, Sequence
 
 import numpy as np
 from pydrake.all import (
+    AbstractValue,
     AddMultibodyPlant,
+    BodyIndex,
+    ContactResults,
     DiagramBuilder,
+    EventStatus,
     JointActuatorIndex,
+    LeafSystem,
     MeshcatVisualizer,
     MultibodyPlantConfig,
     Parser,
@@ -100,8 +110,172 @@ def concat_base(segments: Sequence[PiecewisePolynomial], tol: float = 1e-3) -> P
     return concat(out)
 
 
+# ------------------------------------------------------------ contacts (D-026)
+# Phases in which the gripper may touch the phone (the intended grasp). In
+# every other phase a gripper-phone contact is a collision (e.g. the stowed
+# gripper knocking the phone during search). Provisional, needs team
+# confirmation (D-026): the decision says "gripper-phone excluded" without a
+# phase; alternatives: exclude it in every phase, or only from the moment
+# the fingers start closing.
+GRASP_CONTACT_PHASES = ("grasp", "lift")
+
+
+def classify_contact(kind_a: str, kind_b: str, phase: str) -> str:
+    """What a contact between two bodies means for D-026.
+
+    kinds: "gripper" (WSG bodies, part of the robot), "robot" (base, arm,
+    camera), "phone", "env" (room, furniture, anything else).
+    Returns "collision" (robot vs environment, robot vs phone, or gripper vs
+    phone outside GRASP_CONTACT_PHASES), "grasp" (gripper vs phone during
+    grasp / lift: allowed), "self" (robot vs robot: logged, not a D-026
+    collision) or "ignored" (no robot body: e.g. phone on its support).
+    """
+    robot = ("robot", "gripper")
+    a_robot, b_robot = kind_a in robot, kind_b in robot
+    if not (a_robot or b_robot):
+        return "ignored"
+    if a_robot and b_robot:
+        return "self"
+    other = kind_b if a_robot else kind_a
+    own = kind_a if a_robot else kind_b
+    if other == "phone" and own == "gripper" and phase in GRASP_CONTACT_PHASES:
+        return "grasp"
+    return "collision"
+
+
+def phase_at(phases, t: float) -> str:
+    """Name of the phase containing time t; phases = [(name, t_start, t_end)]
+    in order (the last phase also holds every later time)."""
+    if not phases:
+        return "all"
+    for name, t0, t1 in phases:
+        if t < t1:
+            return name
+    return phases[-1][0]
+
+
+class ContactMonitor(LeafSystem):
+    """Samples the plant's contact results every ``period`` (the plant step,
+    so a contact that lasts one step is still seen) and accumulates, per body
+    pair, its D-026 class, first / last time, number of steps, deepest
+    penetration and largest contact force. Point and hydroelastic contacts
+    are both read."""
+
+    def __init__(self, plant, scene_graph, period: float, phases=None):
+        LeafSystem.__init__(self)
+        self._plant = plant
+        self._inspector = scene_graph.model_inspector()
+        self.phases = list(phases or [])
+        self._port = self.DeclareAbstractInputPort(
+            "contact_results", AbstractValue.Make(ContactResults()))
+        self.DeclarePeriodicPublishEvent(period, 0.0, self._sample)
+        robot = {int(plant.GetModelInstanceByName(n)) for n in scene.ROBOT_INSTANCES}
+        gripper = int(plant.GetModelInstanceByName(scene.GRIPPER_INSTANCE))
+        phone = int(plant.GetModelInstanceByName("phone"))
+        self._kind, self._name = {}, {}
+        for i in range(plant.num_bodies()):
+            body = plant.get_body(BodyIndex(i))
+            inst = body.model_instance()
+            kind = ("gripper" if int(inst) == gripper else "robot" if int(inst) in robot
+                    else "phone" if int(inst) == phone else "env")
+            self._kind[int(body.index())] = kind
+            self._name[int(body.index())] = (
+                f"{plant.GetModelInstanceName(inst)}::{body.name()}")
+        self.pairs = {}               # (name_a, name_b) -> record
+        self.samples = 0
+        self.collision_steps = 0
+        self.self_steps = 0
+        self.ignored = 0              # contacts without a robot body (phone on its support)
+        self.first_collision = None   # record of the first collision
+        self.first_grasp_contact_t = None
+
+    def _body_of_geometry(self, geometry_id):
+        return int(self._plant.GetBodyFromFrameId(
+            self._inspector.GetFrameId(geometry_id)).index())
+
+    def _contacts(self, results):
+        for i in range(results.num_point_pair_contacts()):
+            info = results.point_pair_contact_info(i)
+            yield (int(info.bodyA_index()), int(info.bodyB_index()),
+                   float(info.point_pair().depth), float(np.linalg.norm(info.contact_force())))
+        for i in range(results.num_hydroelastic_contacts()):
+            info = results.hydroelastic_contact_info(i)
+            surface = info.contact_surface()
+            yield (self._body_of_geometry(surface.id_M()), self._body_of_geometry(surface.id_N()),
+                   float("nan"), float(np.linalg.norm(info.F_Ac_W().translational())))
+
+    def _sample(self, context):
+        t = float(context.get_time())
+        results = self._port.Eval(context)
+        self.samples += 1
+        phase = phase_at(self.phases, t)
+        collided = selfc = False
+        for a, b, depth, force in self._contacts(results):
+            cls = classify_contact(self._kind[a], self._kind[b], phase)
+            if cls == "ignored":
+                self.ignored += 1
+                continue
+            names = tuple(sorted((self._name[a], self._name[b])))
+            rec = self.pairs.get(names)
+            if rec is None:
+                rec = self.pairs[names] = dict(
+                    pair=f"{names[0]} vs {names[1]}", cls=cls, phase=phase,
+                    first_t=t, last_t=t, steps=0, max_depth_m=0.0, max_force_n=0.0,
+                    classes={})
+            rec["last_t"] = t
+            rec["steps"] += 1
+            rec["classes"][cls] = rec["classes"].get(cls, 0) + 1
+            if cls == "collision" and rec["cls"] != "collision":
+                # e.g. gripper-phone first in grasp, later outside it
+                rec["cls"], rec["phase"] = "collision", phase
+            if np.isfinite(depth):
+                rec["max_depth_m"] = max(rec["max_depth_m"], depth)
+            rec["max_force_n"] = max(rec["max_force_n"], force)
+            if cls == "collision":
+                collided = True
+                if self.first_collision is None:
+                    self.first_collision = dict(pair=rec["pair"], phase=phase, t=t)
+            elif cls == "self":
+                selfc = True
+            elif cls == "grasp" and self.first_grasp_contact_t is None:
+                self.first_grasp_contact_t = t
+        self.collision_steps += collided
+        self.self_steps += selfc
+        return EventStatus.Succeeded()
+
+    def summary(self) -> dict:
+        """D-026 fields of the trial metrics plus every pair (raw log)."""
+        collisions = [r for r in self.pairs.values() if r["cls"] == "collision"]
+        first = self.first_collision
+        return dict(
+            collision_free=self.first_collision is None,
+            first_collision_pair=None if first is None else first["pair"],
+            first_collision_phase=None if first is None else first["phase"],
+            first_collision_time_s=None if first is None else round(first["t"], 4),
+            collision_pairs=len(collisions),
+            collision_steps=int(self.collision_steps),
+            self_contact_steps=int(self.self_steps),
+            gripper_phone_contact=self.first_grasp_contact_t is not None,
+            contact_samples=int(self.samples),
+            ignored_contacts=int(self.ignored),
+            pairs=sorted(({**r, "first_t": round(r["first_t"], 4),
+                           "last_t": round(r["last_t"], 4)} for r in self.pairs.values()),
+                         key=lambda r: r["first_t"]),
+            phases=[(n, round(a, 4), round(b, 4)) for n, a, b in self.phases],
+        )
+
+
 # ---------------------------------------------------------------- diagram
-def build_sim(meshcat, base_traj, arm_traj, gripper_traj, time_step=0.001, phone_pose=None):
+def build_sim(meshcat, base_traj, arm_traj, gripper_traj, time_step=0.001, phone_pose=None,
+              monitor_contacts: bool = False, phases=None):
+    """Simulation diagram tracking the three reference trajectories.
+
+    ``meshcat=None``: no visualizer (trial runs; the returned visualizer is
+    None). The robot starts where ``base_traj`` starts (any start pose,
+    D-032.4), with the arm stowed and the gripper open. ``monitor_contacts``
+    adds a ContactMonitor (D-026) as ``loggers["contacts"]``; ``phases`` =
+    [(name, t_start, t_end)] names the phase of each contact.
+    """
     builder = DiagramBuilder()
     plant, scene_graph = AddMultibodyPlant(
         # "similar" (a SAP-family solver, so joint PD control still works):
@@ -110,7 +284,8 @@ def build_sim(meshcat, base_traj, arm_traj, gripper_traj, time_step=0.001, phone
         MultibodyPlantConfig(time_step=time_step, discrete_contact_approximation="similar"),
         builder,
     )
-    scene.load_scene(Parser(plant), phone_pose=phone_pose)
+    base_start = np.asarray(base_traj.value(base_traj.start_time()), float).ravel()
+    scene.load_scene(Parser(plant), base_start=tuple(base_start[:3]), phone_pose=phone_pose)
     base = plant.GetModelInstanceByName(scene.BASE_INSTANCE)
     arm = plant.GetModelInstanceByName(scene.ARM_INSTANCE)
     wsg = plant.GetModelInstanceByName(scene.GRIPPER_INSTANCE)
@@ -142,8 +317,13 @@ def build_sim(meshcat, base_traj, arm_traj, gripper_traj, time_step=0.001, phone
         log = builder.AddSystem(VectorLogSink(plant.num_multibody_states(inst)))
         builder.Connect(plant.get_state_output_port(inst), log.get_input_port())
         loggers[name] = log
+    if monitor_contacts:
+        monitor = builder.AddSystem(ContactMonitor(plant, scene_graph, time_step, phases))
+        builder.Connect(plant.get_contact_results_output_port(), monitor.get_input_port(0))
+        loggers["contacts"] = monitor
 
-    visualizer = MeshcatVisualizer.AddToBuilder(builder, scene_graph, meshcat)
+    visualizer = (MeshcatVisualizer.AddToBuilder(builder, scene_graph, meshcat)
+                  if meshcat is not None else None)
     return builder.Build(), plant, visualizer, loggers
 
 

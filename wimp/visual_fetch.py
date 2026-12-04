@@ -13,14 +13,25 @@
     python -m wimp.visual_fetch --random-phone --surface furniture --wait
     python -m wimp.visual_fetch --car --radius 0.6 --wait   # car-like base
     python -m wimp.visual_fetch --smoke 0.9 --show-camera --wait   # heavy smoke (D-029)
+    python -m wimp.visual_fetch --random-start --seed 3 --wait      # paired random start (D-032.4)
+    python -m wimp.visual_fetch --start 0 -3 90 --wait              # start at x, y, yaw (deg)
 
 Every look that does not reach the red-pixel threshold updates the belief
-with the count-aware likelihood of its red-pixel count (D-030).
+with the count-aware likelihood of its red-pixel count (D-030). The search
+looks at most --steps times (default 60, D-032.1) and turns to the chosen
+view's heading before a look when a move stops short of it (D-032.2).
+
+Every run prints one TRIAL_METRICS {json} line, also when it fails
+(failure_stage / failure_reason), and with --trial-log writes the raw trial
+log (wimp/trial_log.py). Success (D-026) = lifted >= 10 cm, phone in hand
+and no robot-environment contact from start to lift (success_lift_only
+keeps the old criterion).
 """
 
 import argparse
 import json
 import os
+import sys
 import time
 
 import numpy as np
@@ -31,15 +42,23 @@ from pydrake.all import (
     RigidTransform,
     Rgba,
     RotationMatrix,
-    Simulator,
-    SpatialVelocity,
 )
 
 from wimp import scene, sim
 from wimp.adding_noise.blur import RgbdBlurConfig
 from wimp.adding_noise.smoke import SmokeConfig
-from wimp.grasping.antipodal import PAD_CENTER_Y, pca_top_down_grasps
+from wimp.grasping.antipodal import pca_top_down_grasps
 from wimp.fetch_timeline import build_fetch_timeline, end_pose
+from wimp.fetch_trial import (
+    add_trial_args,
+    record_phone_estimate,
+    record_trial_setup,
+    resolve_start,
+    save_replay,
+    simulate_and_score,
+    true_phone_pose,
+)
+from wimp.filmstrip import make_filmstrip
 from wimp.grasping.base_placement import choose_base
 from wimp.grasping.gripper_checker import GripperChecker
 from wimp.grasping.kinematics import diff_ik_line
@@ -66,6 +85,7 @@ from wimp.NBV_Selection import (
 )
 from wimp.search_loop import DEFAULT_SEARCH_STEPS, run_search
 from wimp.search_voxel_map import SearchVoxelMap
+from wimp.trial_log import TrialRecorder, fail
 
 PHONE_SIZE = (0.075, 0.15, 0.015)
 SPAWN_DROP_CLEARANCE = 0.004
@@ -112,8 +132,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--steps", type=int, default=DEFAULT_SEARCH_STEPS,
-                    help="max search steps (looks); failed base plans do not count "
-                         "(D-031). Same default for both methods.")
+                    help="max search steps (looks; default 60, D-032.1); failed base plans "
+                         "do not count (D-031). Same default for both methods.")
     ap.add_argument("--car", action="store_true",
                     help="car-like Reeds-Shepp base planner (D-022) instead of the "
                          "default skid-steer planner (D-015, default since D-028)")
@@ -139,18 +159,29 @@ def main():
     ap.add_argument("--show-camera", action="store_true",
                     help="draw every search-camera look in Meshcat as a coloured point "
                          "cloud (camera/look_NN; dropouts are missing points) and save "
-                         "the camera images as PNGs next to --html")
+                         "the camera images as PNGs (and a filmstrip.png) next to --html")
     ap.add_argument("--html", default=os.path.join(scene.REPO_ROOT, "outputs", "visual_fetch.html"))
     ap.add_argument("--wait", action="store_true")
+    add_trial_args(ap)
     args = ap.parse_args()
-
-    blur_config = RgbdBlurConfig(
-        mode=args.blur_mode, sigma=args.blur_sigma, kernel_size=args.blur_kernel_size
-    )
+    args._argv = sys.argv[1:]
+    if args.no_meshcat and args.wait:
+        ap.error("--wait needs Meshcat; drop --no-meshcat")
     try:
         smoke = SmokeConfig(args.smoke)
     except ValueError as error:
         ap.error(str(error))
+
+    # TRIAL_METRICS is printed however the run ends (wimp/trial_log.py).
+    rec = TrialRecorder("visual", trial_log=args.trial_log, save_arrays=not args.no_arrays)
+    with rec.guard():
+        _run(args, smoke, rec)
+
+
+def _run(args, smoke, rec):
+    blur_config = RgbdBlurConfig(
+        mode=args.blur_mode, sigma=args.blur_sigma, kernel_size=args.blur_kernel_size
+    )
     rng = np.random.default_rng(args.seed)
     t_all = time.time()
 
@@ -185,11 +216,16 @@ def main():
     cells, viewpoints, P = load_or_build_nbv(nbv_cache, detection=detection)
     print(f"NBV setup: {len(cells)} visible surface cells, {len(viewpoints)} viewpoints")
 
+    # Start pose (D-032.4): fixed default, --start, or --random-start (drawn
+    # from the seed, the same for both methods).
+    q_start, start_source = resolve_start(args, ps)
+    print(f"Start pose ({start_source}): {np.round(q_start, 3)}", flush=True)
+
     # Choose phone pose (CLI override, random surface, or default)
     if args.phone:
         phone_pose = scene.phone_on_table(*args.phone)
     elif args.random_phone:
-        start_xy = ps.default_base_q()[:2]
+        start_xy = q_start[:2]
         in_bounds = (np.abs(cells[:, 0]) < 4.5) & (np.abs(cells[:, 1]) < 4.5)
         far_enough = (np.linalg.norm(cells[:, :2] - start_xy, axis=1) > 1.2) & in_bounds
         if args.surface == "floor":
@@ -214,6 +250,7 @@ def main():
         )
     else:
         phone_pose = None
+    X_phone = true_phone_pose(phone_pose)     # evaluation only
 
     detector = VirtualZedRedPixelDetector(
         phone_pose=phone_pose, seed=args.seed, blur=blur_config, smoke=smoke
@@ -223,47 +260,57 @@ def main():
         f"(configured range {RED_PIXEL_THRESHOLD_RANGE})",
         flush=True,
     )
+    record_trial_setup(rec, args, "visual", smoke, blur_config, planner, detection, counts,
+                       detector, q_start, start_source, X_phone)
 
     q_arm_stow = ps.arm_stow()
-    camera_dir = os.path.join(scene.REPO_ROOT, "outputs",
-                              f"visual_fetch_camera_smoke{smoke.level:g}")
-    if args.show_camera and os.path.isdir(camera_dir):
+    camera_dir = args.camera_dir or (
+        os.path.join(scene.REPO_ROOT, "outputs", f"visual_fetch_camera_smoke{smoke.level:g}")
+        if args.show_camera else None)
+    if camera_dir and os.path.isdir(camera_dir):
         for old in os.listdir(camera_dir):   # images of an earlier run
             if old.startswith("look_") and old.endswith(".png"):
                 os.remove(os.path.join(camera_dir, old))
 
     # --- Phase 1: vision-only NBV search (shared loop, D-031; no audio) -----
     print("\n=== Phase 1: Vision-only NBV search (greedy over the whole room) ===")
+    rec.begin_search(cells, X_phone.translation(), detection.p_range,
+                     voxel_known=lambda m: m.room_counts())
     search = run_search(
         ps=ps, planner=planner, cells=cells, viewpoints=viewpoints, P=P,
         detector=detector, counts=counts,
         bans=ViewBans(viewpoints),            # D-020: looked from or unreachable
         search_map=SearchVoxelMap(),          # free / occupied / unknown (D-023)
-        q_base=ps.default_base_q(),
+        q_base=q_start,
         belief=np.full(len(cells), 1.0 / len(cells)),
         steps=args.steps, rng=rng,
         before_step=None,                     # method A: no audio
-        camera_dir=camera_dir if args.show_camera else None,
+        camera_dir=camera_dir,
+        observer=rec,                         # evaluation only (D-025)
     )
+    rec.end_search(search, search.belief)
     q_base, found = search.q_base, search.found
     base_trajs, full_path = search.base_trajs, search.full_path
     belief_history, shown_views = search.belief_history, search.views
-    viewpoints_visited = search.looks
-    print_base_motion("search", base_trajs)
+    rec.set_base_motion("search", print_base_motion("search", base_trajs))
+    if camera_dir and shown_views:
+        make_filmstrip(camera_dir, looks=rec.looks)
     if not found:
-        raise SystemExit(f"Visual search did not detect the phone ({search.stop_reason}).")
+        fail("not_detected", f"Visual search did not detect the phone ({search.stop_reason}).")
 
     # --- Phase 2: RGB-D-directed approach and wrist-camera grasp estimate ---
     print("\n=== Phase 2: RGB-D-directed wrist-camera inspection ===", flush=True)
     t_p2 = time.time()
 
     search_points_W, _ = detector.red_points_world(q_base, q_arm_stow)
+    rec.phase2(search_red_points=len(search_points_W))
     if len(search_points_W) < 20:
-        raise SystemExit(
-            f"Search-view RGB-D found only {len(search_points_W)} red depth points; "
-            "cannot estimate an approach location."
-        )
+        fail("handoff",
+             f"Search-view RGB-D found only {len(search_points_W)} red depth points; "
+             "cannot estimate an approach location.")
     approach_target = np.median(search_points_W, axis=0)
+    rec.phase2(approach_target=approach_target.tolist())
+    rec.set(approach_target_error_m=float(np.linalg.norm(approach_target - X_phone.translation())))
     print(
         f"[P2] Search-view RGB-D: {len(search_points_W)} red depth points; "
         f"approach location={np.round(approach_target, 3)}",
@@ -274,16 +321,15 @@ def main():
         ps, planner, q_base, approach_target, seed=args.seed
     )
     if inspection is None:
-        raise SystemExit(
-            "No reachable top-down wrist-camera inspection pose found."
-            + planner_failure(planner)
-        )
+        fail("inspection", "No reachable top-down wrist-camera inspection pose found."
+             + planner_failure(planner))
     base_trajs.append(inspection.base_plan.trajectory)
     full_path.extend(inspection.base_plan.path[1:])
     # Continue from where the drive actually ends: same pose as
     # inspection.q_base, but with the yaw as executed (unwrapped), so the
     # next plan starts without a 2 pi jump (K-2).
     q_base = end_pose(inspection.base_plan.trajectory)
+    rec.phase2(inspection_target=inspection.target.tolist(), inspection_base=q_base.tolist())
     print(
         f"[P2] RGB-D-directed inspection target={np.round(inspection.target, 3)} "
         f"base={np.round(q_base, 3)}",
@@ -296,14 +342,14 @@ def main():
     points_W, _ = wrist_camera.red_points_world(
         inspection.q_base, inspection.q_arm
     )
+    rec.phase2(wrist_red_points=len(points_W))
     if len(points_W) < 20:
-        raise SystemExit(
-            f"Wrist RGB-D found only {len(points_W)} red depth points; "
-            "cannot estimate a grasp pose."
-        )
+        fail("wrist_camera", f"Wrist RGB-D found only {len(points_W)} red depth points; "
+             "cannot estimate a grasp pose.")
     X_WO_est = estimate_phone_pose_from_top_surface(
         points_W, PHONE_SIZE[2]
     )
+    record_phone_estimate(rec, X_WO_est, X_phone)
     print(
         f"[P2] Wrist RGB-D: {len(points_W)} red depth points; "
         f"estimated phone pose={np.round(X_WO_est.translation(), 3)}",
@@ -320,15 +366,16 @@ def main():
 
     t0 = time.time()
     grasps = GripperChecker(X_WO_est).filter(raw_grasps)
+    rec.phase2(raw_grasps=len(raw_grasps), grasps=len(grasps))
     if not grasps:
-        raise SystemExit("No collision-free grasps found.")
+        fail("grasp_candidates", "No collision-free grasps found.")
     print(f"[P2] {len(grasps)} collision-free grasps ({time.time() - t0:.2f} s)", flush=True)
 
     scan_to_stow = plan_arm_path(
         ps, q_base, inspection.q_arm, q_arm_stow, seed=args.seed
     )
     if scan_to_stow is None:
-        raise SystemExit("Arm path planning failed from inspection posture to stow.")
+        fail("arm_plan", "Arm path planning failed from inspection posture to stow.")
     arm_to_inspection = time_arm_path(inspection.arm_path)
     arm_to_stow = time_arm_path(scan_to_stow)
 
@@ -360,12 +407,12 @@ def main():
         ps, [X_WO_est], [grasps], q_base, planner.is_free, is_base_reachable=reachable
     )
     print(f"[P2] choose_base finished in {time.time() - t0:.2f} s | stats={stats}", flush=True)
+    rec.phase2(choose_base=stats, reachable_calls=reach_calls[0])
     if grasp_plan is None:
-        raise SystemExit(
-            f"No reachable parking pose found ({stats})" + planner_failure(planner)
-        )
+        fail("parking", f"No reachable parking pose found ({stats})" + planner_failure(planner))
 
     park_plan = park_plans[tuple(grasp_plan.q_base)]
+    rec.phase2(parking_pose=np.asarray(grasp_plan.q_base, float).tolist())
     print(f"[P2] Parking pose {np.round(grasp_plan.q_base, 3)} | {planner.describe(park_plan)}", flush=True)
     full_path.extend(park_plan.path[1:])  # park_plan.trajectory joins in Phase 3
 
@@ -373,7 +420,7 @@ def main():
     t0 = time.time()
     arm_path = plan_arm_path(ps, grasp_plan.q_base, q_arm_stow, grasp_plan.q_pregrasp, seed=args.seed)
     if arm_path is None:
-        raise SystemExit("Arm path planning failed")
+        fail("arm_plan", "Arm path planning failed")
     arm_to_pre = time_arm_path(arm_path)
     print(f"[P2] Arm path planned in {time.time() - t0:.2f} s", flush=True)
 
@@ -385,6 +432,7 @@ def main():
         grasp_plan.grasp.X_WG.translation() + [0, 0, LIFT_HEIGHT],
     )
     lift = diff_ik_line(ps, grasp_plan.q_base, q_at_grasp, X_lift, 2.5)
+    rec.set(wall_phase2_s=time.time() - t_p2)
     print(f"[P2] Lift solved in {time.time() - t0:.2f} s | Phase 2 total: {time.time() - t_p2:.2f} s", flush=True)
 
     # --- Phase 3: Assemble Full Timeline & Simulate -------------------------
@@ -402,80 +450,40 @@ def main():
         lift=lift,
         dt=DT,
     )
-    base_traj, arm_traj, gripper_traj = timeline.base, timeline.arm, timeline.gripper
-    T_drive, T_end, t_close = timeline.t_parked, timeline.t_end, timeline.t_close
-    print_base_motion("all", [base_traj])
-    print(f"Planning total {time.time() - t_all:.1f} s; motion lasts {T_end:.1f} s")
+    rec.set_base_motion("all", print_base_motion("all", [timeline.base]))
+    print(f"Planning total {time.time() - t_all:.1f} s; motion lasts {timeline.t_end:.1f} s")
 
-    meshcat = scene.start_meshcat()
-    diagram, plant, visualizer, logs = sim.build_sim(
-        meshcat, base_traj, arm_traj, gripper_traj, phone_pose=phone_pose
-    )
-    sim.draw_polyline(meshcat, full_path, "plan/visual_fetch_path", 0.03, 5.0, Rgba(0.1, 0.5, 0.9, 1))
+    def draw(meshcat):
+        sim.draw_polyline(meshcat, full_path, "plan/visual_fetch_path", 0.03, 5.0,
+                          Rgba(0.1, 0.5, 0.9, 1))
+        for idx, (step_idx, b_snap) in enumerate(belief_history):
+            draw_surface_belief(
+                meshcat, cells, b_snap, f"belief/steps/step_{step_idx:02d}",
+                visible=(idx == len(belief_history) - 1),
+            )
+        if args.show_camera:
+            draw_search_views(meshcat, shown_views)
+            print(f"Search-camera looks: Meshcat camera/look_01..{len(shown_views):02d}; "
+                  f"images in {camera_dir}", flush=True)
 
-    for idx, (step_idx, b_snap) in enumerate(belief_history):
-        draw_surface_belief(
-            meshcat, cells, b_snap, f"belief/steps/step_{step_idx:02d}",
-            visible=(idx == len(belief_history) - 1),
-        )
-    if args.show_camera:
-        draw_search_views(meshcat, shown_views)
-        print(f"Search-camera looks: Meshcat camera/look_01..{len(shown_views):02d}; "
-              f"images in {camera_dir}", flush=True)
+    # Phase 3 simulates the whole run once. The phone is no longer reset to
+    # its settled pose at the end of the drive (it was, before D-026, in this
+    # method only): a reset would hide a bump, and the audio-visual pipeline
+    # never did it. Robot contacts are checked at every step (D-026).
+    meshcat = None if args.no_meshcat else scene.start_meshcat()
+    success, _ = simulate_and_score(rec, timeline, search.search_time_s, phone_pose,
+                                    meshcat=meshcat, draw=draw)
+    # TRIAL_METRICS contract (tests/test_trial_metrics_contract.py): these
+    # four keys are in every line; the rest are in wimp/trial_log.METRIC_KEYS.
+    rec.set(**{
+        "success": success,
+        "time_to_grasp_s": float(timeline.t_close),
+        "viewpoints_visited": search.looks,
+        "phone_detected": bool(found),
+    })
+    rec.finish()
 
-    simulator = Simulator(diagram)
-    simulator.Initialize()
-    visualizer.StartRecording(False)
-    t0 = time.time()
-
-    # Let the phone settle for 0.5 s, then zero any micro-drift right before grasping
-    simulator.AdvanceTo(min(0.5, T_drive))
-    ctx = simulator.get_context()
-    pc = plant.GetMyContextFromRoot(ctx)
-    phone_body = plant.GetBodyByName("phone_link")
-    X_WPhone_settled = plant.GetFreeBodyPose(pc, phone_body)
-
-    if T_drive > 0.5:
-        simulator.AdvanceTo(T_drive)
-        plant.SetFreeBodyPose(pc, phone_body, X_WPhone_settled)
-        plant.SetFreeBodySpatialVelocity(pc, phone_body, SpatialVelocity.Zero())
-
-    simulator.AdvanceTo(T_end)
-    visualizer.StopRecording()
-    visualizer.PublishRecording()
-    print(f"Simulated {T_end:.1f} s in {time.time() - t0:.1f} s wall time")
-
-    phone_log = logs["phone"].FindLog(ctx).data()
-    z0, z1 = phone_log[6, 0], phone_log[6, -1]
-    X_WG = plant.EvalBodyPoseInWorld(pc, plant.GetBodyByName("body"))
-    p_pads = X_WG.multiply([0, PAD_CENTER_Y, 0])
-    p_phone = phone_log[4:7, -1]
-    in_hand = np.linalg.norm(p_phone - p_pads) < 0.03
-    lifted = (z1 - z0) >= 0.10
-    print(
-        f"phone z {z0:.3f} -> {z1:.3f} (lift {100 * (z1 - z0):.1f} cm) | "
-        f"phone-to-pads {100 * np.linalg.norm(p_phone - p_pads):.1f} cm"
-    )
-    print("SUCCESS" if (lifted and in_hand) else "FAILURE",
-          f"(lifted >= 10 cm: {lifted}, in hand: {in_hand})")
-    print(
-        "TRIAL_METRICS "
-        + json.dumps(
-            {
-                "success": bool(lifted and in_hand),
-                "time_to_grasp_s": float(t_close),
-                "viewpoints_visited": viewpoints_visited,
-                "phone_detected": found,
-            }
-        ),
-        flush=True,
-    )
-
-    if args.html:
-        os.makedirs(os.path.dirname(args.html), exist_ok=True)
-        with open(args.html, "w") as f:
-            f.write(meshcat.StaticHtml())
-        print(f"replay saved to {args.html}")
+    save_replay(meshcat, args.html)
     if args.wait:
         input("Meshcat is live; press Enter to exit.")
 

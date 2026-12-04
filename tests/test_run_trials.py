@@ -188,20 +188,14 @@ def test_run_one_timeout_and_detection_fallback(tmp_path, monkeypatch):
     assert row["detected"] is False
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "BUG: run_trials subprocesses inherit MESHCAT_PORT (7000 in Docker); with "
-        "--workers > 1 two concurrent fetch sims bind the same port and the second "
-        "dies with 'Meshcat failed to open a websocket port' -> recorded as a failed trial"
-    ),
-)
 def test_concurrent_trials_do_not_share_a_fixed_meshcat_port(tmp_path, monkeypatch):
-    """Inside Docker MESHCAT_PORT=7000 is set for every process. Parallel
-    workers (default --workers 4) each start Meshcat; two sims on the same
-    fixed port crash the second ("Meshcat failed to open a websocket port").
-    Passes if run_trials gives each run its own/no fixed port, or if
-    scene.start_meshcat tolerates a busy fixed port."""
+    """K-4 (fixed): inside Docker MESHCAT_PORT=7000 is set for every process.
+    Parallel workers (default --workers 4) each used to start Meshcat; two
+    sims on the same fixed port crashed the second ("Meshcat failed to open a
+    websocket port"). Passes if run_trials gives each run its own/no fixed
+    port, or if scene.start_meshcat tolerates a busy fixed port. (Was a
+    strict xfail until the runner stripped MESHCAT_PORT and passed
+    --no-meshcat.)"""
     pytest.importorskip("pydrake")
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -281,7 +275,8 @@ def test_main_dry_run_lists_conditions_without_writing(tmp_path, monkeypatch, ca
 def test_main_runs_paired_trials_and_writes_csvs(tmp_path, monkeypatch):
     calls = []
 
-    def fake_run_one(method, condition, trial, seed, phone, steps, timeout_s, log_path):
+    def fake_run_one(method, condition, trial, seed, phone, steps, timeout_s, log_path,
+                     options=None):
         calls.append((method, condition, trial, seed, phone))
         ok = method == "visual"
         return {"method": method, "blur_mode": condition.mode, "sigma": condition.sigma,
@@ -329,3 +324,196 @@ def test_main_rejects_invalid_arguments(monkeypatch, tmp_path, flag):
                                       str(tmp_path / "x"), *flag])
     with pytest.raises(SystemExit):
         rt.main()
+
+
+# ------------------------------------------- trial logging (D-025/026/032)
+def _full_output(**metric_overrides):
+    """Canned fetch output with SEARCH_STATS, two BASE_MOTION lines and a
+    failed run's TRIAL_METRICS (search did not detect the phone)."""
+    stats = {"looks": 60, "failed_plans": 3, "capped_steps": 0, "partial_sightings": 2,
+             "steps_limit": 60, "detected": False, "stop_reason": "step limit",
+             "turns_before_look": 4, "turns_blocked": 1, "turn_yaw_rad": 2.5,
+             "detection_look": None, "detection_time_s": None, "search_time_s": 410.0}
+    motion = {"duration": 410.0, "max_w": 0.8, "max_v": 0.5, "t_max_w": 3.0,
+              "max_jump_yaw": 0.008, "max_jump_xy": 0.005, "yaw_turned": 30.0,
+              "distance": 60.0, "ok": True}
+    m = {"success": False, "time_to_grasp_s": None, "viewpoints_visited": 60,
+         "phone_detected": False, "failure_stage": "not_detected",
+         "failure_reason": "Visual search did not detect the phone (60 looks).",
+         "coverage_before_detection": 0.42, "collision_free": None, "looks": 60,
+         "start_x": 1.0, "start_y": -2.0, "start_yaw_deg": 30.0, "threshold_px": 77}
+    m.update(metric_overrides)
+    return ("Step  0 (look) : ...\n"
+            f"SEARCH_STATS {json.dumps(stats)}\n"
+            f"BASE_MOTION {json.dumps({'phase': 'search', **motion})}\n"
+            f"BASE_MOTION {json.dumps({'phase': 'all', **motion, 'ok': False})}\n"
+            f"TRIAL_METRICS {json.dumps(m)}\n")
+
+
+def test_trial_columns_hold_every_metric_and_stat_once():
+    from wimp.trial_log import BASE_MOTION_KEYS, METRIC_KEYS, SEARCH_STATS_KEYS
+
+    cols = rt.TRIAL_COLUMNS
+    assert len(cols) == len(set(cols))
+    assert set(METRIC_KEYS) <= set(cols)
+    assert {f"search_{k}" for k in SEARCH_STATS_KEYS} <= set(cols)
+    assert {f"motion_{p}_{k}" for p in ("search", "all") for k in BASE_MOTION_KEYS} <= set(cols)
+
+
+def test_run_one_records_search_stats_base_motion_and_failure_from_metrics(
+        tmp_path, monkeypatch):
+    row, _ = _run(tmp_path, monkeypatch, FakeRun(_full_output(), returncode=1))
+    assert set(row) <= set(rt.TRIAL_COLUMNS)
+    assert row["success"] is False and row["detected"] is False
+    # failure_reason / failure_stage come from the script's metrics when present.
+    assert row["failure_stage"] == "not_detected"
+    assert "did not detect" in row["failure_reason"]
+    assert row["coverage_before_detection"] == 0.42 and row["threshold_px"] == 77
+    assert row["search_looks"] == 60 and row["search_stop_reason"] == "step limit"
+    assert row["search_turns_before_look"] == 4
+    assert row["motion_search_yaw_turned"] == 30.0 and row["motion_search_ok"] is True
+    assert row["motion_all_ok"] is False
+    assert row["viewpoints_visited"] == 60
+
+
+def test_run_one_failure_stage_for_crash_timeout_and_no_metrics(tmp_path, monkeypatch):
+    row, _ = _run(tmp_path, monkeypatch, FakeRun("Traceback\n", returncode=1))
+    assert row["failure_stage"] == "crash"
+    row, _ = _run(tmp_path, monkeypatch, FakeRun("done\n"), trial=2)
+    assert row["failure_stage"] == "no_metrics"
+    row, _ = _run(tmp_path, monkeypatch, FakeRun(_full_output(), timeout=True), trial=3)
+    assert row["failure_stage"] == "timeout" and "timeout" in row["failure_reason"]
+
+
+def test_run_one_passes_trial_flags_and_never_a_meshcat_port(tmp_path, monkeypatch):
+    """K-4: no run gets MESHCAT_PORT, every run is told not to open Meshcat,
+    and every run writes its own raw trial log."""
+    monkeypatch.setenv("MESHCAT_PORT", "7000")
+    fake = FakeRun(_metrics_line())
+    monkeypatch.setattr(rt.subprocess, "run", fake)
+    cond = rt.BlurCondition("none", 0.0, 5, smoke=0.3)
+    raw = [tmp_path / "raw" / "a.json", tmp_path / "raw" / "b.json"]
+    rt._run_one("visual", cond, 1, 3, (2.7, 0.2, 10.0), 60, 60.0, tmp_path / "a.log",
+                rt.RunOptions(raw_log=raw[0]))
+    rt._run_one("audio_visual", cond, 1, 3, (2.7, 0.2, 10.0), 60, 60.0, tmp_path / "b.log",
+                rt.RunOptions(random_start=False, raw_log=raw[1], arrays=False,
+                              camera_dir=tmp_path / "cam"))
+    for call in fake.calls:
+        assert "MESHCAT_PORT" not in call["env"]
+        assert "--no-meshcat" in call["command"]
+    a, b = (c["command"] for c in fake.calls)
+    assert a[a.index("--trial-log") + 1] == str(raw[0])
+    assert b[b.index("--trial-log") + 1] == str(raw[1])
+    assert "--random-start" in a and "--random-start" not in b
+    assert "--no-arrays" in b and "--no-arrays" not in a
+    assert b[b.index("--camera-dir") + 1] == str(tmp_path / "cam")
+    assert "--camera-dir" not in a
+    assert os.environ["MESHCAT_PORT"] == "7000"  # the runner's own environment is untouched
+
+
+def test_run_environment_drops_only_meshcat_port():
+    env = rt.run_environment({"MESHCAT_PORT": "7000", "MESHCAT_HOST": "*", "PATH": "/bin"})
+    assert env == {"MESHCAT_HOST": "*", "PATH": "/bin"}
+
+
+def test_check_pairing_detects_unpaired_starts_phones_and_thresholds():
+    def row(method, seed=1, smoke=0.0, **kw):
+        r = {"method": method, "seed": seed, "smoke": smoke, "blur_mode": "none", "sigma": 0.0,
+             "start_x": 1.0, "start_y": 2.0, "start_yaw_deg": 30.0, "phone_x": 2.8,
+             "phone_y": 0.1, "phone_yaw_deg": 5.0, "threshold_px": 60}
+        r.update(kw)
+        return r
+
+    paired = [row("visual"), row("audio_visual"), row("visual", smoke=0.3),
+              row("audio_visual", smoke=0.3), row("visual", seed=2, start_x=-1.0)]
+    assert rt.check_pairing(paired) == []
+    # Rows without logged values (crashed runs) are skipped.
+    assert rt.check_pairing(paired + [row("audio_visual", seed=2, start_x=None)]) == []
+    problems = rt.check_pairing([row("visual"), row("audio_visual", threshold_px=61)])
+    assert len(problems) == 1 and "threshold_px" in problems[0]
+    problems = rt.check_pairing([row("visual"), row("visual", smoke=0.6, start_y=0.0)])
+    assert len(problems) == 1 and "start pose differs across conditions" in problems[0]
+
+
+def test_default_step_limit_matches_the_search_loop():
+    """D-032.1: run_trials and both fetch scripts default to 60 looks."""
+    pytest.importorskip("pydrake")
+    from wimp import search_loop
+
+    assert rt.DEFAULT_STEPS == search_loop.DEFAULT_SEARCH_STEPS == 60
+
+
+def test_main_writes_batch_folder_with_manifest_raw_logs_and_failures(tmp_path, monkeypatch):
+    seen = []
+
+    def fake_run_one(method, condition, trial, seed, phone, steps, timeout_s, log_path,
+                     options=None):
+        seen.append((method, seed, steps, options, log_path))
+        options.raw_log.write_text(json.dumps({"schema": "wimp-trial-log/1"}))
+        ok = method == "visual"
+        return {"method": method, "smoke": condition.smoke, "blur_mode": condition.mode,
+                "sigma": condition.sigma, "kernel_size": condition.kernel_size,
+                "trial": trial, "seed": seed, "detected": ok, "phone_detected": ok,
+                "success": ok, "failure_stage": "" if ok else "exception",
+                "looks": 3 if ok else None,
+                "start_x": float(seed), "start_y": 0.0, "start_yaw_deg": 0.0,
+                "threshold_px": 50, "raw_log": str(options.raw_log),
+                "raw_log_ok": options.raw_log.exists(), "wall_time_s": 1.0}
+
+    monkeypatch.setattr(rt, "_run_one", fake_run_one)
+    out_dir = tmp_path / "batch"
+    monkeypatch.setattr(sys, "argv", ["run_trials", "--trials", "2", "--smoke-levels", "0",
+                                      "0.6", "--workers", "1", "--output-dir", str(out_dir)])
+    rt.main()
+    assert len(seen) == 8
+    # Defaults: 60 looks, paired random starts, arrays on, no filmstrips.
+    assert {s[2] for s in seen} == {60}
+    assert all(s[3].random_start and s[3].arrays and s[3].camera_dir is None for s in seen)
+    # Every run has its own log and raw log in the batch folder.
+    assert len({s[3].raw_log for s in seen}) == len({s[4] for s in seen}) == 8
+    assert all(s[3].raw_log.parent == out_dir / "raw" for s in seen)
+    assert all(s[4].parent == out_dir / "logs" for s in seen)
+    manifest = json.loads((out_dir / "manifest.json").read_text())
+    for key in ("git_commit", "git_dirty_files", "args", "calibration_sha256", "created",
+                "finished", "seeds", "conditions", "csv_columns"):
+        assert key in manifest
+    assert manifest["seeds"] == [0, 1] and manifest["runs_completed"] == 8
+    assert manifest["rows_with_metrics"] == manifest["raw_logs_ok"] == 8
+    assert manifest["pairing_ok"] is True
+    with (out_dir / "trials.csv").open() as f:
+        reader = csv.DictReader(f)
+        assert tuple(reader.fieldnames) == rt.TRIAL_COLUMNS
+        assert len(list(reader)) == 8
+    with (out_dir / "failures.csv").open() as f:
+        failures = {(r["method"], r["smoke"], r["outcome"]): int(r["count"])
+                    for r in csv.DictReader(f)}
+    assert failures[("visual", "0.0", "success")] == 2
+    assert failures[("audio_visual", "0.6", "exception")] == 2
+    with (out_dir / "summary.csv").open() as f:
+        summary = list(csv.DictReader(f))
+    assert len(summary) == 4
+    for row in summary:
+        assert row["mean_looks"] == ("3.0" if row["method"] == "visual" else "")
+
+
+def test_main_fixed_start_and_filmstrip_flags(tmp_path, monkeypatch):
+    seen = []
+
+    def fake_run_one(method, condition, trial, seed, phone, steps, timeout_s, log_path,
+                     options=None):
+        seen.append(options)
+        return {"method": method, "smoke": condition.smoke, "blur_mode": condition.mode,
+                "sigma": condition.sigma, "kernel_size": condition.kernel_size,
+                "trial": trial, "seed": seed, "detected": False, "success": False,
+                "raw_log": str(options.raw_log)}
+
+    monkeypatch.setattr(rt, "_run_one", fake_run_one)
+    out_dir = tmp_path / "batch"
+    monkeypatch.setattr(sys, "argv", [
+        "run_trials", "--trials", "1", "--smoke-levels", "0", "--methods", "visual",
+        "--fixed-start", "--no-arrays", "--filmstrips", "--steps", "7", "--workers", "1",
+        "--output-dir", str(out_dir)])
+    rt.main()
+    (opt,) = seen
+    assert not opt.random_start and not opt.arrays
+    assert opt.camera_dir == out_dir / "camera" / opt.run_id

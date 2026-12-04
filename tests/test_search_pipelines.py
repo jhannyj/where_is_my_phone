@@ -445,18 +445,147 @@ def test_capped_step_ends_without_a_look(monkeypatch, capsys, small_nbv):
 @pytest.mark.parametrize("module_name", ["wimp.visual_fetch", "wimp.audio_visual_fetch"])
 def test_both_methods_default_to_the_same_step_limit(module_name, monkeypatch, capsys,
                                                      small_nbv):
-    """D-031: same default --steps for both methods (30; was 30 vision-only,
-    15 audio-visual; run_trials passes --steps 30 to both, see
-    test_run_trials.py)."""
+    """D-031 / D-032.1: same default --steps for both methods (60 since
+    D-032.1; was 30, and before D-031 30 vision-only, 15 audio-visual;
+    run_trials passes --steps 60 to both, see test_run_trials.py)."""
     import importlib
 
     module = importlib.import_module(module_name)
     _patch_pipeline(module, monkeypatch, small_nbv, steps=None)
     stats = _search_stats(_run_search(module, capsys))
-    assert stats["steps_limit"] == search_loop.DEFAULT_SEARCH_STEPS == 30
+    assert stats["steps_limit"] == search_loop.DEFAULT_SEARCH_STEPS == 60
     # In this small fake world the audio-visual belief can run out of views
-    # before 30 looks (stop reason "no view left"); otherwise all 30 are used.
-    assert stats["looks"] == 30 or (stats["looks"] < 30
+    # before 60 looks (stop reason "no view left"); otherwise all 60 are used.
+    assert stats["looks"] == 60 or (stats["looks"] < 60
                                     and stats["stop_reason"] == "no view left")
     if module_name == "wimp.visual_fetch":
-        assert stats["looks"] == 30 and stats["stop_reason"] == "step limit"
+        assert stats["looks"] == 60 and stats["stop_reason"] == "step limit"
+
+
+# ------------------------------------------ trial logging (D-025/026/032)
+def _metrics(out):
+    lines = [l for l in out.splitlines() if l.startswith("TRIAL_METRICS ")]
+    assert len(lines) == 1, f"expected one TRIAL_METRICS line, got {len(lines)}"
+    return json.loads(lines[0][len("TRIAL_METRICS "):])
+
+
+@pytest.mark.parametrize("module_name", ["wimp.visual_fetch", "wimp.audio_visual_fetch"])
+def test_failed_search_prints_trial_metrics_and_writes_raw_log(
+        module_name, monkeypatch, capsys, small_nbv, tmp_path):
+    """TRIAL_METRICS is printed also when the search fails (failure_stage
+    not_detected), and --trial-log writes one record per look."""
+    import importlib
+
+    from wimp.trial_log import LOOK_KEYS, METRIC_KEYS, RAW_LOG_SCHEMA
+
+    module = importlib.import_module(module_name)
+    log = tmp_path / "run.json"
+    _patch_pipeline(module, monkeypatch, small_nbv, extra_args=["--trial-log", str(log)])
+    out = _run_search(module, capsys)
+    m = _metrics(out)
+    assert set(m) == set(METRIC_KEYS)
+    assert m["success"] is False and m["phone_detected"] is False
+    assert m["failure_stage"] == "not_detected" and "did not detect" in m["failure_reason"]
+    assert m["looks"] == m["viewpoints_visited"] == STEPS and m["steps_limit"] == STEPS
+    assert m["detection_look"] is None and m["stop_reason"] == "step limit"
+    assert m["start_source"] == "default" and m["seed"] == 0
+    assert 0.0 <= m["coverage_before_detection"] <= 1.0
+    assert m["coverage_before_detection"] == m["coverage_at_detection"]  # never detected
+    assert m["collision_free"] is None          # not simulated
+    raw = json.loads(log.read_text())
+    assert raw["schema"] == RAW_LOG_SCHEMA and raw["metrics"] == m
+    assert [r["look"] for r in raw["looks"]] == list(range(1, STEPS + 1))
+    for r in raw["looks"]:
+        assert set(r) == set(LOOK_KEYS)
+    # Coverage per look is a non-decreasing curve ending at the metric.
+    cov = [r["coverage"] for r in raw["looks"]]
+    assert cov == sorted(cov) and cov[-1] == m["coverage_before_detection"]
+    arrays = np.load(tmp_path / "run.npz")
+    assert arrays["belief_before"].shape == (STEPS, m["n_cells"])
+    assert len(arrays["obs_offsets"]) == STEPS + 1
+    if module_name.endswith("audio_visual_fetch"):
+        assert all(r["audio"] is not None for r in raw["looks"])
+    else:
+        assert all(r["audio"] is None for r in raw["looks"])
+
+
+@pytest.mark.parametrize("module_name", ["wimp.visual_fetch", "wimp.audio_visual_fetch"])
+def test_handoff_failure_prints_trial_metrics_with_detection(
+        module_name, monkeypatch, capsys, small_nbv):
+    """Detection at look 3, then Phase 2 stops (no red depth points): the
+    metrics say where (handoff), when the phone was detected and how much
+    was covered before (looks 1-2) and at detection (looks 1-3)."""
+    import importlib
+
+    module = importlib.import_module(module_name)
+    _patch_pipeline(module, monkeypatch, small_nbv, script=(0, 0, 80))
+    with pytest.raises(SystemExit) as exc:
+        module.main()
+    assert "red depth points" in str(exc.value)
+    m = _metrics(capsys.readouterr().out)
+    assert m["failure_stage"] == "handoff" and m["success"] is False
+    assert m["phone_detected"] is True and m["detection_look"] == 3
+    assert m["detection_time_s"] > 0 and m["detection_red_pixels"] == 80
+    assert m["coverage_before_detection"] <= m["coverage_at_detection"]
+
+
+@pytest.mark.parametrize("module_name", ["wimp.visual_fetch", "wimp.audio_visual_fetch"])
+def test_exception_prints_trial_metrics(module_name, monkeypatch, capsys, small_nbv):
+    """An unexpected error still prints TRIAL_METRICS (failure_stage
+    exception) and is re-raised."""
+    import importlib
+
+    module = importlib.import_module(module_name)
+    _patch_pipeline(module, monkeypatch, small_nbv)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(module, "run_search", boom)
+    with pytest.raises(RuntimeError, match="boom"):
+        module.main()
+    m = _metrics(capsys.readouterr().out)
+    assert m["failure_stage"] == "exception" and "RuntimeError: boom" in m["failure_reason"]
+    assert m["success"] is False and m["looks"] is None
+
+
+class ShortMover(FakeMover):
+    """step_toward stand-in that stops halfway to views more than 0.2 m
+    away, facing its driving direction (as a real stride that stops short
+    of the view does)."""
+
+    def __call__(self, ps, planner, q_base, goal_pose, rng, step_dist=1.8):
+        FakeMover.calls.append((np.asarray(goal_pose, float).copy(), True))
+        q_base = np.asarray(q_base, float)
+        d = goal_pose[:2] - q_base[:2]
+        dist = float(np.linalg.norm(d))
+        if dist <= 0.2:
+            return FakePlan(q_base, goal_pose)
+        xy = q_base[:2] + 0.5 * d
+        return FakePlan(q_base, np.array([xy[0], xy[1], np.arctan2(d[1], d[0])]))
+
+
+@pytest.mark.parametrize("module_name", ["wimp.visual_fetch", "wimp.audio_visual_fetch"])
+def test_turn_before_look_when_a_move_stops_short(module_name, monkeypatch, capsys,
+                                                  small_nbv, tmp_path):
+    """D-032.2: when a move stops short of the chosen view, the robot turns
+    in place to the view's heading before looking; the turn is part of the
+    executed (continuous, speed-limited) base motion."""
+    import importlib
+
+    module = importlib.import_module(module_name)
+    log = tmp_path / "run.json"
+    _patch_pipeline(module, monkeypatch, small_nbv, extra_args=["--trial-log", str(log)])
+    monkeypatch.setattr(search_loop, "step_toward", ShortMover())
+    out = _run_search(module, capsys)
+    stats = _search_stats(out)
+    assert stats["turns_before_look"] >= 1 and out.count("(turn)") >= 1
+    looks = json.loads(log.read_text())["looks"]
+    for r in looks:
+        # Every look faces its view's heading, unless the turn was not needed.
+        dyaw = (r["pose"][2] - r["view_pose"][2] + np.pi) % (2 * np.pi) - np.pi
+        assert abs(dyaw) < 1e-3, r
+    assert sum(r["turn_status"] == "turned" for r in looks) == stats["turns_before_look"]
+    (line,) = [l for l in out.splitlines() if l.startswith("BASE_MOTION ")]
+    report = json.loads(line[len("BASE_MOTION "):])
+    assert report["ok"] is True       # within W_MAX / V_MAX, no jumps

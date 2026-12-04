@@ -63,6 +63,10 @@ def _polyline_length(path) -> float:
 
 
 class CarBasePlanner:
+    # A car-like base cannot turn in place (D-022): the search's turn to the
+    # view's heading before a look (D-032.2) is skipped for it.
+    can_turn_in_place = False
+
     def __init__(
         self,
         ps: Optional[PlanningScene] = None,
