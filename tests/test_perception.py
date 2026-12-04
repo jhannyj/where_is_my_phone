@@ -217,6 +217,55 @@ def test_wrist_blur_keeps_pose_estimate_close(phone_pose, inspection):
     np.testing.assert_allclose(est.translation()[:2], phone_pose.translation()[:2], atol=0.02)
 
 
+def test_wrist_smoke_keeps_pose_estimate_close(phone_pose, inspection):
+    """D-029: at the 0.5 m inspection height even smoke 0.9 (t = 0.64)
+    leaves the phone red; about a third of its depth returns drop out, and
+    the kept ones are exact, so the pose estimate stays close."""
+    _, plan = inspection
+    p0, _ = WristRgbdCamera(phone_pose=phone_pose).red_points_world(plan.q_base, plan.q_arm)
+    for level in (0.3, 0.6, 0.9):
+        cam = WristRgbdCamera(phone_pose=phone_pose, smoke=level, seed=3)
+        pts, _ = cam.red_points_world(plan.q_base, plan.q_arm)
+        assert 0.3 * len(p0) < len(pts) < len(p0)
+        est = estimate_phone_pose_from_top_surface(pts, 0.015)
+        np.testing.assert_allclose(est.translation()[:2], phone_pose.translation()[:2],
+                                   atol=0.02)
+
+
+def test_search_camera_smoke_hazes_colour_and_drops_depth(phone_pose):
+    """D-029 on the search camera: colour is exactly the haze of the clear
+    frame, depth returns drop out at rate 1 - t (kept ones exact), the red
+    count never grows with the smoke level, and dropouts are seeded per run
+    but fresh in every frame."""
+    from wimp.adding_noise.smoke import SmokeConfig, haze_color
+
+    clear = VirtualZedRedPixelDetector(phone_pose=phone_pose, seed=0)
+    q_arm = _q_arm(clear)
+    c0, d0, _ = clear.render(SEES_PHONE, q_arm)
+    v0 = clear.look(SEES_PHONE, q_arm)
+    assert v0.red_pixels > 50 and not np.isnan(d0).any()
+    counts = [v0.red_pixels]
+    finite = np.isfinite(d0) & (d0 > 0)
+    for level in (0.3, 0.6, 0.9):
+        det = VirtualZedRedPixelDetector(phone_pose=phone_pose, seed=0, smoke=level)
+        c, d, _ = det.render(SEES_PHONE, q_arm)
+        dropped = np.isnan(d) & finite
+        t = np.exp(-level * d0[finite] * det.ray_factor[finite])
+        assert dropped.sum() / finite.sum() == pytest.approx(1 - t.mean(), abs=0.01)
+        kept = finite & ~np.isnan(d)
+        np.testing.assert_array_equal(d[kept], d0[kept])
+        np.testing.assert_array_equal(
+            c, haze_color(c0, d0, SmokeConfig(level), det.ray_factor))
+        counts.append(det.look(SEES_PHONE, q_arm).red_pixels)
+    assert counts == sorted(counts, reverse=True) and counts[-1] < counts[0]
+    a = VirtualZedRedPixelDetector(phone_pose=phone_pose, seed=5, smoke=0.6)
+    b = VirtualZedRedPixelDetector(phone_pose=phone_pose, seed=5, smoke=0.6)
+    da1, da2 = a.render(SEES_PHONE, q_arm)[1], a.render(SEES_PHONE, q_arm)[1]
+    db1 = b.render(SEES_PHONE, q_arm)[1]
+    np.testing.assert_array_equal(np.isnan(da1), np.isnan(db1))
+    assert not np.array_equal(np.isnan(da1), np.isnan(da2))
+
+
 def test_find_approach_plan_reaches_free_base_near_target(phone_planning_scene, car_planner):
     target = np.array([PHONE_XYYAW[0], PHONE_XYYAW[1], PHONE_TOP_Z])
     plan = find_approach_plan(phone_planning_scene, car_planner, SEES_PHONE, target, seed=0)

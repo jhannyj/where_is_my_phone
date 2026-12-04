@@ -1,5 +1,7 @@
 """Both fetch pipelines build the search voxel map at every visited viewpoint
-(D-023), and the visual-only pipeline never touches audio.
+(D-023), update the belief with the count-aware likelihood after every look
+that does not detect the phone (D-030), hand off to Phase 2 on detection,
+and the visual-only pipeline never touches audio.
 
 Phase 1 (search) of each fetch demo's main() runs for real, with the slow or
 privileged parts replaced by small fakes: the planning scene, the base
@@ -67,18 +69,23 @@ def _camera_pose(q_base):
 
 
 class FakeDetector:
-    """Search camera that never sees the phone; a wall 2 m ahead."""
+    """Search camera with a wall 2 m ahead that never sees the phone, or
+    sees the red-pixel counts in ``script`` (one per look, then 0)."""
 
     instances = []
+    script = ()
 
-    def __init__(self, phone_pose=None, seed=0, blur=None):
+    def __init__(self, phone_pose=None, seed=0, blur=None, smoke=None):
         self.minimum_red_pixels = 50
         self.looks = []
+        self.smoke = smoke
         FakeDetector.instances.append(self)
 
     def look(self, q_base, q_arm):
+        i = len(self.looks)
+        n = FakeDetector.script[i] if i < len(FakeDetector.script) else 0
         view = SearchView(
-            found=False, red_pixels=0,
+            found=n >= self.minimum_red_pixels, red_pixels=n,
             depth=np.full((24, 32), 2.0),
             X_WC=_camera_pose(np.asarray(q_base, float)),
             info=CameraInfo(width=32, height=24, fov_y=np.pi / 3),
@@ -89,6 +96,11 @@ class FakeDetector:
 
     def detects_phone(self, q_base, q_arm):  # pragma: no cover - must not be used
         raise AssertionError("search must use look() so the map gets the depth")
+
+    def red_points_world(self, q_base, q_arm):
+        """Phase 2 handoff (D-017): no red depth points here, so the demo
+        stops right after the handoff."""
+        return np.empty((0, 3)), None
 
 
 class SpyMap(SearchVoxelMap):
@@ -119,8 +131,9 @@ def small_nbv():
 loaded = []  # detection models the pipeline asked load_or_build_nbv for
 
 
-def _patch_pipeline(module, monkeypatch, small_nbv, extra_args=()):
+def _patch_pipeline(module, monkeypatch, small_nbv, extra_args=(), script=()):
     FakeDetector.instances.clear()
+    FakeDetector.script = tuple(script)
     SpyMap.instances.clear()
     monkeypatch.setattr(module, "PlanningScene", FakePlanningScene)
     monkeypatch.setattr(module, "CarBasePlanner", lambda *a, **k: object())
@@ -210,36 +223,74 @@ def test_audio_visual_pipeline_updates_map_every_step_and_keeps_audio(
 
 
 @pytest.mark.parametrize("module_name", ["wimp.visual_fetch", "wimp.audio_visual_fetch"])
-@pytest.mark.parametrize("blur_args, blur", [
-    ([], ("none", 0.0, 5)),
-    (["--blur-mode", "both", "--blur-sigma", "1.5", "--blur-kernel-size", "5"], ("both", 1.5, 5)),
-    (["--blur-mode", "color", "--blur-sigma", "0.5"], ("color", 0.5, 5)),
-    (["--blur-mode", "depth", "--blur-sigma", "1.0"], ("depth", 1.0, 5)),
+@pytest.mark.parametrize("cond_args, blur, smoke", [
+    ([], ("none", 0.0, 5), 0.0),
+    (["--blur-mode", "both", "--blur-sigma", "1.5", "--blur-kernel-size", "5"], ("both", 1.5, 5), 0.0),
+    (["--blur-mode", "color", "--blur-sigma", "0.5"], ("color", 0.5, 5), 0.0),
+    (["--blur-mode", "depth", "--blur-sigma", "1.0"], ("depth", 1.0, 5), 0.0),
+    (["--smoke", "0.6"], ("none", 0.0, 5), 0.6),
+    (["--smoke", "0.9"], ("none", 0.0, 5), 0.9),
 ])
-def test_pipeline_uses_detection_model_of_its_blur_condition(
-        module_name, blur_args, blur, monkeypatch, capsys, small_nbv):
-    """D-024: the planner's P (load_or_build_nbv) and the miss update
-    (observed_visibility) both use the calibrated model of the trial's blur."""
+def test_pipeline_uses_models_of_its_sensor_condition(
+        module_name, cond_args, blur, smoke, monkeypatch, capsys, small_nbv):
+    """D-024 / D-029 / D-030: the planner's P (load_or_build_nbv) uses the
+    calibrated range model of the trial's condition, the camera gets the
+    trial's smoke, and every non-detecting look updates the belief with the
+    count model of the same condition."""
     import importlib
 
     from wimp.adding_noise.blur import RgbdBlurConfig
+    from wimp.adding_noise.smoke import SmokeConfig
 
     module = importlib.import_module(module_name)
-    _patch_pipeline(module, monkeypatch, small_nbv, extra_args=blur_args)
+    _patch_pipeline(module, monkeypatch, small_nbv, extra_args=cond_args)
     seen = []
-    real_observed = nbv.observed_visibility
+    real_update = nbv.update_after_look
 
-    def spy_observed(pose, cells, view, detection=None):
-        seen.append(detection)
-        return real_observed(pose, cells, view, detection=detection)
+    def spy_update(b, n, pose, cells, view, model):
+        seen.append((n, model))
+        return real_update(b, n, pose, cells, view, model)
 
-    monkeypatch.setattr(module, "observed_visibility", spy_observed)
+    monkeypatch.setattr(module, "update_after_look", spy_update)
     out = _run_search(module, capsys)
     mode, sigma, k = blur
     config = RgbdBlurConfig() if mode == "none" else RgbdBlurConfig(mode, sigma, k)
-    expected = nbv.detection_model(config)
+    expected = nbv.detection_model(config, smoke=smoke)
     assert loaded == [expected]
-    # One miss update per look, all with the same model.
+    (detector,) = FakeDetector.instances
+    assert detector.smoke == SmokeConfig(smoke)
+    # One count-aware update per look, all with the condition's count model.
+    counts = nbv.count_model(config, smoke=smoke)
     assert len(seen) == out.count("(look)") >= 2
-    assert all(d == expected for d in seen)
-    assert f"blur {nbv.blur_condition_key(config)}" in out
+    assert all(m == counts for _, m in seen)
+    assert f"blur {nbv.blur_condition_key(config)}, smoke {smoke:g}" in out
+
+
+@pytest.mark.parametrize("module_name", ["wimp.visual_fetch", "wimp.audio_visual_fetch"])
+def test_partial_sighting_updates_belief_and_detection_hands_off(
+        module_name, monkeypatch, capsys, small_nbv):
+    """D-030: a look with 0 < n < threshold is a partial sighting: the
+    belief is updated with its count (not as a miss) and the search goes
+    on; reaching the threshold stops the search without a belief update and
+    hands off to the D-017 Phase 2 (here it stops there: no red depth)."""
+    import importlib
+
+    module = importlib.import_module(module_name)
+    _patch_pipeline(module, monkeypatch, small_nbv, script=(0, 30, 80))
+    seen = []
+    real_update = nbv.update_after_look
+
+    def spy_update(b, n, pose, cells, view, model):
+        seen.append(n)
+        return real_update(b, n, pose, cells, view, model)
+
+    monkeypatch.setattr(module, "update_after_look", spy_update)
+    with pytest.raises(SystemExit) as exc:
+        module.main()
+    out = capsys.readouterr().out
+    assert "red depth points" in str(exc.value)          # reached Phase 2
+    assert "Red-pixel threshold reached" in out
+    assert out.count("(look)") == 3
+    assert seen == [0, 30]                                # no update for the detecting look
+    assert out.count("PARTIAL SIGHTING") == 1
+    assert "1 partial sightings" in out

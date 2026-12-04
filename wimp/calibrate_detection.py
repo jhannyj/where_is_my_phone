@@ -1,5 +1,7 @@
-"""Calibrate the planner's detection-range model against the real red-pixel
-detector, per blur condition (D-024).
+"""Calibrate the planner's detection-range model (D-024) and the red-pixel
+count model of the belief update (D-030) against the real red-pixel
+detector, per sensor condition: the smoke levels (D-029 haze) and the E-9
+blur proxies.
 
     python -m wimp.calibrate_detection              # writes data/calibration/
     python -m wimp.calibrate_detection --locations 1 --out-dir /tmp/cal   # quick check
@@ -11,10 +13,13 @@ that the search camera detects the phone at distance d as
 
 (times the frustum test and the voxel-map transmission, D-023). This script
 measures what the detector actually does and fits ``full_range``,
-``zero_range`` and ``max_detect`` for each blur condition of the E-9
-experiment (``wimp/adding_noise/run_trials.py``: clear air plus every mode x
-sigma at the default kernel). The planner then uses the fitted values of the
-trial's blur condition.
+``zero_range`` and ``max_detect`` for each sensor condition of
+``wimp/adding_noise/run_trials.py``: clear air, the smoke levels 0.3 / 0.6 /
+0.9 (D-029) and every E-9 blur mode x sigma at the default kernel. The
+planner then uses the fitted values of the trial's condition. For the
+count-aware belief update (D-030) it also fits, per condition, the count
+model n ~ round(LogNormal(median k d^-alpha, sigma)) by maximum likelihood
+(``NBV_Selection.CountModel``).
 
 Method:
 1. Phone locations are drawn from the planner's own surface cells
@@ -35,10 +40,11 @@ Method:
    gripper) is in front of it: a clear line of sight. Combinations no
    approach direction satisfies (e.g. a floor phone closer than the
    camera's lower field-of-view edge allows) are skipped and counted.
-3. Each accepted pose is rendered once without blur; every blur condition
-   is applied to that same colour image (exactly what the detector does) and
-   the red pixels are counted. Depth blur does not change the colour image,
-   so its counts equal clear air.
+3. Each accepted pose is rendered once without smoke or blur; every
+   condition is applied to that same frame exactly as the detector does
+   (haze from the rendered depth, then blur) and the red pixels are counted.
+   Depth blur and smoke depth dropouts do not change the colour image, so
+   depth-blur counts equal clear air.
 4. The per-run threshold T is uniform on ``RED_PIXEL_THRESHOLD_RANGE``
    (D-016). The planner uses the hit rate marginalised over T (provisional,
    needs team confirmation, D-024; floor and furniture samples are pooled,
@@ -47,6 +53,9 @@ Method:
    the fitted plateau capped at ``NBV_Selection.MAX_DETECT`` (0.95, so a miss
    never zeroes the belief), with the two ranges refitted at that cap.
    Fits per fixed threshold (20, 40, ..., 100) are stored for reference.
+5. Count model (D-030, provisional form): maximum likelihood of
+   (k, alpha, sigma) over all samples of the condition, with the count the
+   rounded log-normal (a count 0 is the mass below 0.5).
 
 Outputs (``--out-dir``, default ``data/calibration/``):
 * ``detection_counts.csv``: one row per accepted pose, its geometry, and the
@@ -56,7 +65,10 @@ Outputs (``--out-dir``, default ``data/calibration/``):
   planner, ``NBV_Selection.detection_model``), fit quality, binned hit
   rates, coverage, a background (phone hidden) false-positive check and the
   rendered field of view.
-* ``detection_range.png``: hit rate vs distance per condition with the fits.
+* ``detection_range.png``: hit rate vs distance per condition with the fits
+  (top row: smoke levels).
+* ``count_model.png``: red-pixel counts vs distance per smoke level with the
+  fitted count model (median and 10-90 % band) and P(count = 0).
 """
 
 import argparse
@@ -78,14 +90,18 @@ from wimp.adding_noise.run_trials import (
     BLUR_MODES,
     DEFAULT_KERNEL_SIZE,
     DEFAULT_SIGMAS,
+    DEFAULT_SMOKE_LEVELS,
     build_conditions,
+    build_smoke_conditions,
 )
+from wimp.adding_noise.smoke import SmokeConfig, haze_color, ray_length_factor
 
 CALIBRATION_DIR = os.path.dirname(nbv.DETECTION_CALIBRATION)
 COUNTS_CSV = "detection_counts.csv"
 PARAMS_JSON = os.path.basename(nbv.DETECTION_CALIBRATION)
 PLOT_PNG = "detection_range.png"
-FORMAT = 1
+COUNT_PLOT_PNG = "count_model.png"
+FORMAT = 2   # 2: smoke conditions (D-029) and count models (D-030)
 
 # Sampling design. Distances are camera-to-phone-centre (m), as in the
 # planner's range term; bearings are the horizontal angle off the optical
@@ -112,19 +128,36 @@ PHONE_LIFT = 0.001                         # as scene.phone_on_table
 
 # --------------------------------------------------------------- conditions
 def calibration_conditions():
-    """Every blur condition run_trials uses by default (E-9)."""
-    return build_conditions(list(BLUR_MODES), list(DEFAULT_SIGMAS), DEFAULT_KERNEL_SIZE)
+    """Every condition run_trials can run by default: clear air, the D-029
+    smoke levels and the E-9 blur conditions (each alone, not combined)."""
+    blur = build_conditions(list(BLUR_MODES), list(DEFAULT_SIGMAS), DEFAULT_KERNEL_SIZE)
+    smoke = [c for c in build_smoke_conditions(DEFAULT_SMOKE_LEVELS, DEFAULT_KERNEL_SIZE)
+             if c.smoke > 0]
+    return blur[:1] + smoke + blur[1:]
 
 
-def condition_key(mode, sigma, kernel_size):
-    return nbv.blur_condition_key(RgbdBlurConfig(mode, float(sigma), int(kernel_size))
-                                  if mode != "none" else RgbdBlurConfig())
+def condition_key(mode, sigma, kernel_size, smoke=0.0):
+    blur = (RgbdBlurConfig(mode, float(sigma), int(kernel_size))
+            if mode != "none" else RgbdBlurConfig())
+    return nbv.sensor_condition_key(blur, SmokeConfig(float(smoke)))
+
+
+def _key(c):
+    return condition_key(c.mode, c.sigma, c.kernel_size, getattr(c, "smoke", 0.0))
 
 
 def _blur_config(condition):
     if condition.mode == "none":
         return RgbdBlurConfig()
     return RgbdBlurConfig(condition.mode, condition.sigma, condition.kernel_size)
+
+
+def apply_condition(color, depth, condition, ray_factor):
+    """The colour image the detector counts on under ``condition``: haze
+    (D-029, from the rendered depth) and then blur (E-9), as in
+    VirtualZedRedPixelDetector._capture."""
+    smoke = SmokeConfig(float(getattr(condition, "smoke", 0.0)))
+    return blur_color(haze_color(color, depth, smoke, ray_factor), _blur_config(condition))
 
 
 # ------------------------------------------------------------- fitting
@@ -247,6 +280,93 @@ def fit_condition(d, counts, threshold_range, cap=None):
         "fit": fit_quality(d, h, used),
         "by_threshold": by_threshold,
     }
+
+
+def count_logpmf(n, d, k, alpha, sigma):
+    """log P(count = n | distance d) of the D-030 count model (vectorised),
+    computed in log space so far tails do not underflow to log(0)."""
+    from scipy.special import log_ndtr
+
+    n = np.asarray(n, dtype=float)
+    d = np.asarray(d, dtype=float)
+    log_mu = np.log(k) - alpha * np.log(d)
+    hi = (np.log(n + 0.5) - log_mu) / sigma
+    lo = (np.log(np.maximum(n - 0.5, 1e-300)) - log_mu) / sigma
+    lo = np.where(n >= 1, lo, -np.inf)
+    upper = lo > 0
+    # log(Phi(b) - Phi(a)) = log Phi(b) + log1p(-exp(log Phi(a) - log Phi(b))),
+    # on the upper tail with (-b, -a) swapped.
+    a = np.where(upper, -hi, lo)
+    b = np.where(upper, -lo, hi)
+    la, lb = log_ndtr(a), log_ndtr(b)
+    with np.errstate(divide="ignore"):
+        return lb + np.log1p(-np.exp(np.minimum(la - lb, 0.0)))
+
+
+def fit_count_model(d, counts):
+    """Maximum-likelihood (k, alpha, sigma) of the D-030 count model for
+    samples (distance, red-pixel count), with fit-quality numbers."""
+    from scipy.optimize import minimize
+
+    d = np.asarray(d, dtype=float)
+    n = np.asarray(counts, dtype=float)
+    pos = n > 0
+    if pos.sum() >= 3:   # start: least squares on log counts of n > 0
+        A = np.column_stack([np.ones(pos.sum()), -np.log(d[pos])])
+        (c0, a0), *_ = np.linalg.lstsq(A, np.log(n[pos]), rcond=None)
+        s0 = max(float(np.std(np.log(n[pos]) - A @ [c0, a0])), 0.2)
+    else:
+        c0, a0, s0 = 0.0, 2.0, 1.0
+
+    def nll(theta):
+        logk, alpha, logs = theta
+        return -float(np.sum(count_logpmf(n, d, np.exp(logk), alpha, np.exp(logs))))
+
+    best = None
+    for start in ([c0, a0, np.log(s0)], [c0, a0 + 2.0, np.log(s0) + 0.5],
+                  [np.log(max(np.median(n[d <= 1.0]), 1.0)) if np.any(d <= 1.0) else c0,
+                   4.0, 0.0]):
+        res = minimize(nll, start, method="Nelder-Mead",
+                       options={"xatol": 1e-6, "fatol": 1e-6, "maxiter": 20000, "maxfev": 20000})
+        if best is None or res.fun < best.fun:
+            best = res
+    logk, alpha, logs = best.x
+    k, sigma = float(np.exp(logk)), float(np.exp(logs))
+    return {"k": round(k, 4), "alpha": round(float(alpha), 4), "sigma": round(sigma, 4),
+            "neg_log_lik_per_sample": round(float(best.fun) / len(n), 4),
+            "fit": count_fit_quality(d, n, k, float(alpha), sigma)}
+
+
+def count_fit_quality(d, n, k, alpha, sigma):
+    """Per distance level: measured vs model median count, fraction of
+    zero counts vs model P(0), and how many samples fall below the model's
+    10 % / above its 90 % quantile (0.10 each if the spread is right)."""
+    from scipy.special import ndtr
+
+    levels = np.unique(np.round(d, 2))
+    z10, z90 = -1.2816, 1.2816
+    rows = {"distance_m": [float(x) for x in levels], "n": [], "median_measured": [],
+            "median_model": [], "zero_frac_measured": [], "p_zero_model": [],
+            "frac_below_q10": [], "frac_above_q90": []}
+    for lv in levels:
+        sel = np.round(d, 2) == lv
+        mu = k * lv ** (-alpha)
+        q10, q90 = mu * np.exp(z10 * sigma), mu * np.exp(z90 * sigma)
+        rows["n"].append(int(sel.sum()))
+        rows["median_measured"].append(float(np.median(n[sel])))
+        rows["median_model"].append(round(float(mu), 2))
+        rows["zero_frac_measured"].append(round(float(np.mean(n[sel] == 0)), 4))
+        rows["p_zero_model"].append(round(float(ndtr((np.log(0.5) - np.log(mu)) / sigma)), 4))
+        rows["frac_below_q10"].append(round(float(np.mean(n[sel] + 0.5 < q10)), 4))
+        rows["frac_above_q90"].append(round(float(np.mean(n[sel] - 0.5 > q90)), 4))
+    zero_err = np.abs(np.array(rows["zero_frac_measured"]) - np.array(rows["p_zero_model"]))
+    log_med_err = np.abs(np.log((np.array(rows["median_measured"]) + 0.5)
+                                / (np.array(rows["median_model"]) + 0.5)))
+    rows["max_abs_zero_frac_error"] = round(float(zero_err.max()), 4)
+    rows["max_abs_zero_frac_error_at_m"] = float(levels[int(np.argmax(zero_err))])
+    rows["max_abs_log_median_ratio"] = round(float(log_med_err.max()), 4)
+    rows["max_abs_log_median_ratio_at_m"] = float(levels[int(np.argmax(log_med_err))])
+    return rows
 
 
 # ------------------------------------------------------------ geometry
@@ -397,6 +517,7 @@ class _Scene:
         self.q_arm = self.detector.q_template[self.detector.robot_indices.arm_q].copy()
         self.ps = PlanningScene(phone_pose=self.hidden)
         self.info = self.detector.info
+        self.ray_factor = ray_length_factor(self.info)
 
     def base_free(self, q_base):
         return self.ps.is_free(self.ps.full_q(q_base=q_base, q_arm=self.ps.arm_stow()))
@@ -405,6 +526,7 @@ class _Scene:
         self.detector.set_phone_pose(X_WP)
 
     def render(self, q_base):
+        """Raw frame (this detector has no smoke and no blur)."""
         return self.detector.render(np.asarray(q_base, float), self.q_arm)
 
 
@@ -429,8 +551,8 @@ SKIP_REASONS = ("geometry", "outside image", "base collision", "occluded")
 
 def try_sample(sc, loc, rel_yaw, dist, bearing, rng):
     """Find an approach direction giving a clear, in-image view of the phone
-    at (dist, bearing). Returns ((record, colour image, q_base, X_WP), None)
-    or (None, reason)."""
+    at (dist, bearing). Returns ((record, colour image, depth image, q_base,
+    X_WP), None) or (None, reason)."""
     surface_z = loc[2]
     center_z = surface_z + PHONE_SIZE[2] / 2 + PHONE_LIFT
     dz = nbv.CAM_HEIGHT - center_z
@@ -478,7 +600,7 @@ def try_sample(sc, loc, rel_yaw, dist, bearing, rng):
             "u_px": round(float(uc[0]), 1), "v_px": round(float(vc[0]), 1),
             "phone_px": int(len(t)),   # pixels whose ray hits the phone (silhouette)
         }
-        return (rec, color, q_base, X_WP), None
+        return (rec, color, depth, q_base, X_WP), None
     return None, SKIP_REASONS[stage]
 
 
@@ -510,11 +632,11 @@ def choose_locations(sc, cells, rng, n_per_class):
     return chosen
 
 
-def red_counts(color, conditions):
+def red_counts(color, depth, conditions, ray_factor):
     from wimp.perception.zed_detector import count_red_pixels
 
-    return {condition_key(c.mode, c.sigma, c.kernel_size):
-            count_red_pixels(blur_color(color, _blur_config(c))) for c in conditions}
+    return {_key(c): count_red_pixels(apply_condition(color, depth, c, ray_factor))
+            for c in conditions}
 
 
 def background_check(sc, conditions, rng, n_views):
@@ -524,8 +646,8 @@ def background_check(sc, conditions, rng, n_views):
     idx = rng.choice(len(vps), size=min(n_views, len(vps)), replace=False)
     counts = []
     for i in idx:
-        color, _, _ = sc.render(vps[i])
-        counts.append(red_counts(color, conditions))
+        color, depth, _ = sc.render(vps[i])
+        counts.append(red_counts(color, depth, conditions, sc.ray_factor))
     keys = list(counts[0])
     return {
         "views": int(len(idx)),
@@ -616,10 +738,11 @@ def fit_all(rows, keys, threshold_range, conditions):
     d = np.array([r["distance_m"] for r in rows])
     out = []
     for c in conditions:
-        key = condition_key(c.mode, c.sigma, c.kernel_size)
+        key = _key(c)
         n = np.array([r["red_px_" + key] for r in rows])
         h = marginal_hit_rate(n, threshold_range)
         res = fit_condition(d, n, threshold_range)
+        res["count_model"] = fit_count_model(d, n)
         levels, all_rate = binned(d, h)
         floor = np.array([r["surface"] == "floor" for r in rows])
         _, floor_rate = binned(d, h, floor)
@@ -627,13 +750,24 @@ def fit_all(rows, keys, threshold_range, conditions):
         rel = np.array([r["rel_yaw_deg"] for r in rows])
         by_yaw = {str(int(y)): binned(d, h, rel == y)[1] for y in REL_YAWS_DEG}
         out.append({
-            "key": key, "mode": c.mode, "sigma": float(c.sigma), "kernel_size": int(c.kernel_size),
+            "key": key, "smoke": float(getattr(c, "smoke", 0.0)), "mode": c.mode,
+            "sigma": float(c.sigma), "kernel_size": int(c.kernel_size),
             **res,
             "binned": {"distance_m": levels, "hit_rate": all_rate, "floor": floor_rate,
                        "furniture": furn_rate, "by_rel_yaw_deg": by_yaw,
                        "n": [int(np.sum(np.round(d, 2) == lv)) for lv in levels]},
         })
     return out
+
+
+def _style(ax, TEXT2, GRID):
+    ax.grid(True, color=GRID, linewidth=0.8)
+    ax.set_axisbelow(True)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    for side in ("left", "bottom"):
+        ax.spines[side].set_color(GRID)
+    ax.tick_params(colors=TEXT2, labelsize=8)
 
 
 def plot(params, path):
@@ -643,18 +777,30 @@ def plot(params, path):
 
     BLUE, ORANGE, AQUA, GRAY = "#257de0", "#f47230", "#00b894", "#8c8c8c"
     TEXT, TEXT2, GRID = "#191919", "#666666", "#e6e6e6"
-    by_key = {p["key"]: p for p in params["conditions"]}
-    sigmas = sorted({p["sigma"] for p in params["conditions"] if p["mode"] != "none"})
-    modes = [m for m in BLUR_MODES if any(p["mode"] == m for p in params["conditions"])]
+    conds = params["conditions"]
+    by_key = {p["key"]: p for p in conds}
+    smokes = sorted({p.get("smoke", 0.0) for p in conds if p.get("smoke", 0.0) > 0})
+    sigmas = sorted({p["sigma"] for p in conds if p["mode"] != "none"})
+    modes = [m for m in BLUR_MODES if any(p["mode"] == m for p in conds)]
+    # Row 0: clear + smoke levels (D-029); then one row per blur mode (E-9).
+    grid = []
+    if smokes:
+        grid.append([by_key["none"]] + [next(p for p in conds if p.get("smoke", 0.0) == s
+                                             and p["mode"] == "none") for s in smokes])
+    for mode in modes:
+        grid.append([by_key["none"]] + [next((q for q in conds if q["mode"] == mode
+                                              and abs(q["sigma"] - sg) < 1e-9
+                                              and q.get("smoke", 0.0) == 0), None)
+                                        for sg in sigmas])
+    ncol = max(len(r) for r in grid)
     old = params["uncalibrated_d020"]
-    fig, axes = plt.subplots(len(modes), len(sigmas) + 1, figsize=(3.3 * (len(sigmas) + 1), 2.9 * len(modes)),
+    fig, axes = plt.subplots(len(grid), ncol, figsize=(3.3 * ncol, 2.9 * len(grid)),
                              sharex=True, sharey=True, squeeze=False)
     x = np.linspace(0, 5.5, 300)
-    for i, mode in enumerate(modes):
-        for j, sigma in enumerate([0.0] + sigmas):
+    for i, row in enumerate(grid):
+        for j in range(ncol):
             ax = axes[i, j]
-            p = by_key["none"] if j == 0 else next(
-                (q for q in params["conditions"] if q["mode"] == mode and abs(q["sigma"] - sigma) < 1e-9), None)
+            p = row[j] if j < len(row) else None
             if p is None:
                 ax.axis("off")
                 continue
@@ -671,27 +817,86 @@ def plot(params, path):
                     color=BLUE, linewidth=2, label="fitted planner model")
             ax.plot(x, piecewise_linear(x, old["full_range"], old["zero_range"], old["max_detect"]),
                     color=GRAY, linewidth=1.5, linestyle="--", label="old D-020 model (2 m / 5 m)")
-            title = "clear air" if j == 0 else f"{mode} blur, $\\sigma$={sigma:g}"
+            if p["key"] == "none":
+                title = "clear air"
+            elif p.get("smoke", 0.0) > 0:
+                title = f"smoke {p['smoke']:g} (haze, D-029)"
+            else:
+                title = f"{p['mode']} blur, $\\sigma$={p['sigma']:g} (E-9)"
             ax.set_title(f"{title}\nfull {p['full_range']:.2f} m, zero {p['zero_range']:.2f} m",
                          fontsize=9, color=TEXT)
-            ax.grid(True, color=GRID, linewidth=0.8)
-            ax.set_axisbelow(True)
-            for s in ("top", "right"):
-                ax.spines[s].set_visible(False)
-            for s in ("left", "bottom"):
-                ax.spines[s].set_color(GRID)
-            ax.tick_params(colors=TEXT2, labelsize=8)
+            _style(ax, TEXT2, GRID)
             ax.set_xlim(0, 5.3)
             ax.set_ylim(-0.02, 1.03)
-            if i == len(modes) - 1:
+            if i == len(grid) - 1:
                 ax.set_xlabel("camera-to-phone distance (m)", fontsize=8, color=TEXT2)
             if j == 0:
                 ax.set_ylabel("hit rate (threshold marginalised)", fontsize=8, color=TEXT2)
     handles, labels = axes[0, 0].get_legend_handles_labels()
     fig.legend(handles, labels, loc="lower center", ncol=5, frameon=False, fontsize=8.5)
-    fig.suptitle("Red-pixel detector hit rate vs distance per blur condition, with the fitted "
-                 "planner range model (D-024)", fontsize=11, color=TEXT)
+    fig.suptitle("Red-pixel detector hit rate vs distance per smoke level (top row) and blur "
+                 "condition, with the fitted planner range model (D-024, D-029)",
+                 fontsize=11, color=TEXT)
     fig.tight_layout(rect=(0, 0.05, 1, 0.97))
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+
+
+def plot_counts(params, rows, path):
+    """Counts vs distance per smoke level, with the fitted D-030 count model
+    (median, 10-90 % band) and P(count = 0) against the measured zero rate."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    BLUE, ORANGE, GRAY = "#257de0", "#f47230", "#8c8c8c"
+    TEXT, TEXT2, GRID = "#191919", "#666666", "#e6e6e6"
+    conds = [p for p in params["conditions"] if p["mode"] == "none"]
+    conds.sort(key=lambda p: p.get("smoke", 0.0))
+    d = np.array([r["distance_m"] for r in rows])
+    rng = np.random.default_rng(0)
+    jitter = rng.uniform(-0.05, 0.05, len(d))
+    fig, axes = plt.subplots(2, len(conds), figsize=(3.4 * len(conds), 6.2), sharex=True,
+                             squeeze=False, gridspec_kw={"height_ratios": [2.2, 1]})
+    x = np.linspace(0.55, 5.1, 200)
+    for j, p in enumerate(conds):
+        m = p["count_model"]
+        n = np.array([r["red_px_" + p["key"]] for r in rows])
+        ax = axes[0, j]
+        ax.scatter(d + jitter, n + 0.5, s=4, color=BLUE, alpha=0.25, linewidths=0,
+                   label="measured (count + 0.5)")
+        mu = m["k"] * x ** (-m["alpha"])
+        ax.plot(x, mu, color=ORANGE, linewidth=2, label="model median k d$^{-\\alpha}$")
+        ax.fill_between(x, mu * np.exp(-1.2816 * m["sigma"]), mu * np.exp(1.2816 * m["sigma"]),
+                        color=ORANGE, alpha=0.15, linewidth=0, label="model 10-90 %")
+        lo, hi = params["detector"]["threshold_range"]
+        ax.axhspan(lo, hi, color=GRAY, alpha=0.12, linewidth=0, label="threshold range")
+        ax.set_yscale("log")
+        ax.set_ylim(0.4, 3000)
+        title = "clear air" if p["key"] == "none" else f"smoke {p['smoke']:g}"
+        ax.set_title(f"{title}\nk={m['k']:.0f} px, $\\alpha$={m['alpha']:.2f}, "
+                     f"$\\sigma$={m['sigma']:.2f}", fontsize=9, color=TEXT)
+        _style(ax, TEXT2, GRID)
+        if j == 0:
+            ax.set_ylabel("red pixels (+0.5, log)", fontsize=8, color=TEXT2)
+        f = m["fit"]
+        ax2 = axes[1, j]
+        ax2.plot(f["distance_m"], f["zero_frac_measured"], linestyle="none", marker="o",
+                 markersize=4.5, color=BLUE, label="measured fraction with 0 px")
+        from scipy.special import ndtr
+        ax2.plot(x, ndtr((np.log(0.5) - np.log(mu)) / m["sigma"]), color=ORANGE, linewidth=2,
+                 label="model P(0)")
+        ax2.set_ylim(-0.03, 1.03)
+        _style(ax2, TEXT2, GRID)
+        ax2.set_xlabel("camera-to-phone distance (m)", fontsize=8, color=TEXT2)
+        if j == 0:
+            ax2.set_ylabel("P(count = 0)", fontsize=8, color=TEXT2)
+    h1, l1 = axes[0, 0].get_legend_handles_labels()
+    h2, l2 = axes[1, 0].get_legend_handles_labels()
+    fig.legend(h1 + h2, l1 + l2, loc="lower center", ncol=6, frameon=False, fontsize=8)
+    fig.suptitle("Red-pixel count model of the belief update per smoke level (D-030): "
+                 "count = round(LogNormal(k d^-alpha, sigma))", fontsize=11, color=TEXT)
+    fig.tight_layout(rect=(0, 0.06, 1, 0.96))
     fig.savefig(path, dpi=110)
     plt.close(fig)
 
@@ -718,7 +923,7 @@ def main(argv=None):
     csv_path = os.path.join(args.out_dir, COUNTS_CSV)
     json_path = os.path.join(args.out_dir, PARAMS_JSON)
     conditions = calibration_conditions()
-    keys = [condition_key(c.mode, c.sigma, c.kernel_size) for c in conditions]
+    keys = [_key(c) for c in conditions]
     t_start = time.time()
     extra = {}
 
@@ -747,9 +952,9 @@ def main(argv=None):
                             k = f"{surface}|{dist:g}|{reason}"
                             skipped[k] = skipped.get(k, 0) + 1
                             continue
-                        rec, color, q_base, X_WP = res
+                        rec, color, depth, q_base, X_WP = res
                         rec = {"sample": len(records), "location": li, "surface": surface, **rec}
-                        counts = red_counts(color, conditions)
+                        counts = red_counts(color, depth, conditions, sc.ray_factor)
                         if not checked_detector:
                             _check_matches_detector(q_base, X_WP, conditions, counts)
                             checked_detector = True
@@ -791,11 +996,14 @@ def main(argv=None):
         raise SystemExit(f"{csv_path} lacks conditions {sorted(missing)}; re-run without --refit-only")
     params = {
         "format": FORMAT,
-        "description": "Planner detection-range model per blur condition, fitted to the "
-                       "rendered red-pixel detector (D-024). Regenerate with "
+        "description": "Planner detection-range model (D-024) and belief-update count model "
+                       "(D-030) per sensor condition (smoke level, D-029; blur, E-9), fitted "
+                       "to the rendered red-pixel detector. Regenerate with "
                        "`python -m wimp.calibrate_detection`.",
         "model": "p(d) = max_detect * clip((zero_range - d) / (zero_range - full_range), 0, 1); "
                  "d = camera-to-phone distance (m)",
+        "count_model_form": "count = round(X), ln X ~ Normal(ln(k * d^-alpha), sigma^2); "
+                            "maximum likelihood over all samples; provisional (D-030)",
         "threshold_handling": "hit rate marginalised over the per-run red-pixel threshold "
                               "(uniform integer on detector.threshold_range); provisional (D-024)",
         "command": extra.get("command", " ".join(
@@ -804,6 +1012,7 @@ def main(argv=None):
         **{k: extra[k] for k in ("generated", "refit", "git_commit", "git_dirty",
                                  "scene_files_sha256") if k in extra},
         "camera": nbv.camera_signature(),
+        "smoke": nbv.smoke_signature(),
         "detector": {"red_min_intensity": RED_MIN_INTENSITY,
                      "red_dominance_ratio": RED_DOMINANCE_RATIO,
                      "threshold_range": list(RED_PIXEL_THRESHOLD_RANGE)},
@@ -815,27 +1024,37 @@ def main(argv=None):
         json.dump(params, f, indent=1)
         f.write("\n")
     plot(params, os.path.join(args.out_dir, PLOT_PNG))
+    plot_counts(params, rows, os.path.join(args.out_dir, COUNT_PLOT_PNG))
     print("\ncondition        full   zero   max   (fitted max)  rmse_bins  max_bin_err  linear_ok")
     for p in params["conditions"]:
         q = p["fit"]
         print(f"{p['key']:<15} {p['full_range']:5.2f}  {p['zero_range']:5.2f}  {p['max_detect']:.2f}"
               f"  ({p['fitted_max_detect']:.2f})        {q['rmse_bins']:.3f}      "
               f"{q['max_abs_bin_error']:.3f} @ {q['max_abs_bin_error_at_m']:g} m   {q['linear_form_ok']}")
+    print("\ncount model (D-030)   k       alpha   sigma   nll/sample  max|zero err|  max|ln med ratio|")
+    for p in params["conditions"]:
+        m = p["count_model"]
+        f = m["fit"]
+        print(f"{p['key']:<15} {m['k']:9.1f}  {m['alpha']:6.3f}  {m['sigma']:6.3f}  "
+              f"{m['neg_log_lik_per_sample']:8.3f}    {f['max_abs_zero_frac_error']:.3f} @ "
+              f"{f['max_abs_zero_frac_error_at_m']:g} m   {f['max_abs_log_median_ratio']:.2f} @ "
+              f"{f['max_abs_log_median_ratio_at_m']:g} m")
     print(f"wrote {json_path} and {os.path.join(args.out_dir, PLOT_PNG)} "
           f"({time.time() - t_start:.0f} s)", flush=True)
 
 
 def _check_matches_detector(q, X_WP, conditions, counts):
-    """Sanity check once: counting on the blurred raw frame equals what a
-    detector built with that blur reports (look() path)."""
+    """Sanity check once: counting on the hazed / blurred raw frame equals
+    what a detector built with that smoke and blur reports (look() path)."""
     from wimp.perception.zed_detector import VirtualZedRedPixelDetector
 
     for c in conditions:
         if c.mode not in ("none", "color"):
             continue
-        det = VirtualZedRedPixelDetector(phone_pose=X_WP, seed=0, blur=_blur_config(c))
+        det = VirtualZedRedPixelDetector(phone_pose=X_WP, seed=0, blur=_blur_config(c),
+                                         smoke=SmokeConfig(float(getattr(c, "smoke", 0.0))))
         view = det.look(q, det.q_template[det.robot_indices.arm_q])
-        key = condition_key(c.mode, c.sigma, c.kernel_size)
+        key = _key(c)
         if view.red_pixels != counts[key]:
             raise RuntimeError(f"calibration count {counts[key]} != detector {view.red_pixels} ({key})")
 

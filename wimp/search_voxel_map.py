@@ -92,9 +92,12 @@ class SearchView:
     """One rendered search-camera frame at a visited viewpoint.
 
     ``depth`` is the optical-axis (z) depth image in metres, as rendered
-    (inf = beyond range, 0 = too close), after any smoke blur.
+    (inf = beyond range, 0 = too close), after any smoke (D-029: haze
+    dropouts are NaN, "no data") or blur.
     ``robot_geometry_poses`` are the robot's collision shapes in world at
     that moment, used to remove the robot's own body from the depth returns.
+    ``color`` is the RGB(A) frame the red pixels were counted on (for
+    display only; None if not kept).
     """
 
     found: bool
@@ -103,6 +106,7 @@ class SearchView:
     X_WC: RigidTransform
     info: CameraInfo
     robot_geometry_poses: list = field(default_factory=list)
+    color: np.ndarray | None = None
 
 
 def _depth_plane(depth):

@@ -1110,12 +1110,271 @@ for now; the main ones are swept in E-13.
 
 ---
 
+## D-029 Smoke model: distance-based haze ✅ (decided and implemented 2026-12-04)
+
+**Context:** agent 4's calibration (D-024) showed that Gaussian blur is not
+a usable smoke proxy: colour blur spreads the red and makes the phone
+*easier* to detect (range 1.57 → 1.79 m), and depth blur mostly creates
+phantom obstacles from the robot's own arm. Real smoke degrades far objects
+more than near ones; uniform blur cannot.
+
+| Option | Pros | Cons |
+|---|---|---|
+| **Distance-based haze: pixel → grey smoke colour by t = exp(−density × depth); depth returns drop out with probability 1 − t** | Standard haze/fog model; one parameter per smoke level; far objects lose colour first, so detection range shrinks with smoke; no phantom obstacles | Needs a mapping from the proposal's 0 / 0.3 / 0.6 / 0.9 levels to densities |
+| Haze + the existing blur | Slightly more realistic look | More parameters; blur still slightly helps red detection |
+| Keep blur, add uniform contrast loss | Small change | Not distance-dependent |
+
+**Decision (Jhanny):** distance-based haze for the 0 / 0.3 / 0.6 / 0.9 smoke
+levels, on the search and wrist cameras. Blur stays available but is no
+longer the smoke model (E-9 becomes a side experiment). Re-run the D-024
+calibration under haze.
+
+**Implementation (2026-12-04).** `wimp/adding_noise/smoke.py` (new):
+`SmokeConfig(level)`, `transmission`, `haze_color`, `drop_depth`,
+`apply_smoke`. Applied in the search camera
+(`VirtualZedRedPixelDetector(smoke=...)`, D-016) and the wrist RGB-D camera
+(`WristRgbdCamera(smoke=...)`, D-017); the audio sensor is untouched. Per
+pixel, with d the distance along the pixel's ray (z-depth × the pixel's
+ray-length factor from the intrinsics):
+
+    colour' = t · colour + (1 − t) · A,   t = exp(−β · d)
+
+and the pixel's depth return becomes NaN ("no data", which every depth
+consumer already treats as invalid: no voxel point, no carving, not "reached"
+by the D-023 test, not a red depth point) with probability 1 − t, drawn per
+pixel and frame from `default_rng([stream, seed])` (search camera stream 29,
+wrist camera 290, so one camera's looks never shift the other's draws). No
+blur. Smoke 0 is the identity and draws no random numbers. Usage:
+`--smoke LEVEL` on `wimp.visual_fetch` and `wimp.audio_visual_fetch`
+(default 0); `--show-camera` saves every search image and draws the looks in
+Meshcat. `wimp.adding_noise.run_trials` now runs the 4 smoke levels × both
+methods by default (`--smoke-levels` to change them); the E-9 blur
+conditions need `--experiment blur`.
+
+Provisional choices (simplest defensible; **need team confirmation**):
+
+| Choice | Picked | Alternatives |
+|---|---|---|
+| Level → density β | linear, **β = level × 1.0 /m** (`DENSITY_PER_LEVEL`) | exponential spacing; pick β per level to hit target detection ranges; visibility-distance form β = 3 / V |
+| Smoke colour A | **grey 64** (`SMOKE_GREY`): about the room's median brightness (67), i.e. smoke lit like the room, and below the red mask's intensity floor (80), so haze can only remove red pixels | lighter grey (128): brightens the phone's dark-red sides into the mask, so light smoke *extended* the range (+25 % red pixels at 1.25–1.5 m with β 0.2), like blur did; per-pixel scene-lit smoke |
+| Dropouts | independent per pixel, probability 1 − t (same t as the colour) | correlated blobs; dropout only beyond a range; noisy depth instead of dropouts |
+| No-return pixels (beyond 5 m, depth inf) | drawn as pure smoke (t = 0) | leave unhazed; haze at the 6 m colour clip distance |
+| Both cameras | same model and β | wrist camera clearer (shorter path) |
+
+**Measured detection range** (re-run of `python -m wimp.calibrate_detection`,
+1,657 samples at the same 40 locations as D-024; blur entries unchanged;
+plot `data/calibration/detection_range.png`, top row; fitted values in
+`data/calibration/detection_range.json`; full = hit rate 0.95 up to here,
+zero = 0 from here, piecewise-linear D-024 form):
+
+| Smoke level | β (1/m) | Full range (m) | Zero range (m) | Measured hit rate at 1.0 / 1.25 / 1.5 / 1.75 / 2.0 / 2.5 m |
+|---|---|---|---|---|
+| 0 (clear) | 0 | 1.57 | 3.06 | 1.00 / 1.00 / 0.99 / 0.88 / 0.69 / 0.30 |
+| 0.3 | 0.3 | 1.69 | 2.10 | 1.00 / 1.00 / 0.97 / 0.81 / 0.23 / 0.03 |
+| 0.6 | 0.6 | 0.94 | 1.82 | 1.00 / 0.54 / 0.28 / 0.13 / 0.05 / 0 |
+| 0.9 | 0.9 | 0.89 | 1.60 | 0.85 / 0.40 / 0.16 / 0 / 0 / 0 |
+
+More smoke never adds red pixels (checked per sample) and the measured hit
+rate never rises with smoke (tested). Smoke 0.3's fitted *full* range is
+slightly longer than clear air's (1.69 vs 1.57 m): an artefact of the
+two-segment linear form (its hit rate falls later but much more steeply),
+not of the data; the zero range and the 50 % distance (2.28 → 1.88 → 1.36 →
+1.23 m) both shrink monotonically. At smoke 0.6 the linear form is a poor
+fit (`linear_form_ok` false, up to 0.12 off at 1 m). Background check: 0 red
+pixels in 200 phone-hidden views at every level. The phone's pixels leave
+the red mask in two steps: its darker sides at about β·d ≈ 0.56, its brightest
+pixels at about β·d ≈ 1.6.
+
+**Phantom obstacles (D-023 worry): none.** Method as in D-024: the 30 look
+poses of two smoke-0 runs rendered again; voxel maps from clear and hazed
+depth (clear map: 18,697 occupied voxels); planning rays from 150 random
+candidate views (71,487 open in the clear map):
+
+| Smoke | Occupied where clear is free / unknown | Clear occupied lost | Clear free lost | Planning rays newly blocked / opened | Mean change in expected transmission | Valid depth dropped | Cells "reached" lost (all / within 1.5 m) |
+|---|---|---|---|---|---|---|---|
+| 0.3 | 0 / 0 | 1,193 | 2,150 | 0 / 111 | +0.001 | 48 % | 47 % / 33 % |
+| 0.6 | 0 / 0 | 4,416 | 14,064 | 0 / 447 | −0.004 | 69 % | 65 % / 52 % |
+| 0.9 | 0 / 0 | 7,876 | 38,186 | 0 / 730 | −0.045 | 80 % | 72 % / 70 % |
+
+Dropouts only remove information (fewer known voxels, no voxel ever
+appears), as intended. The cost is on the belief side: with D-023's
+single-pixel "reached" test, a dropped pixel makes its cell count as not
+looked at, so smoke slows down crossing off cells even close to the robot
+(see D-030, "Worries").
+
+## D-030 Partial sightings: count-aware belief update ✅ (decided and implemented 2026-12-04)
+
+**Context:** a look that sees some red pixels but fewer than the detection
+threshold is treated as a plain miss, which lowers the belief exactly where
+the phone is. Haze will make this more common.
+
+| Option | Pros | Cons |
+|---|---|---|
+| **Count-aware Bayes update: likelihood of the observed red-pixel count if the phone were at each cell, from a fitted count-vs-distance model per smoke level, plus a small chance of red with no phone** | Principled; a few red pixels raise belief near the phone instead of lowering it | Depends on the sensor calibration (same data as D-024) |
+| Drive closer on any red | Simple, works | Hand-written rule |
+| Keep the gentler miss update (D-024) | No work | Partial sightings still push belief away from the phone |
+
+**Decision (Jhanny):** count-aware update, using a simple formula
+(count ≈ k · distance^−α with a spread, about 3 numbers per smoke level)
+rather than a lookup table. Reaching the threshold still triggers the
+grasp handoff.
+
+**Why this is not "training":** the calibration measures a physical sensor
+property (how many red pixels a phone of this size gives at a distance in a
+given smoke level); it does not depend on the room layout or where the
+phone is hidden. The planner already depends on the same data (D-024).
+
+**Safeguards, only if there is extra time** (Jhanny: check whether the
+concern is real and worth it): E-18 and E-19.
+
+**Implementation (2026-12-04).** `wimp/NBV_Selection.py`: `CountModel`,
+`count_model()`, `false_red_pmf()`, `observed_cells()`, `count_likelihood()`,
+`update_after_look()`; fitting in `wimp/calibrate_detection.py`
+(`fit_count_model`, stored per condition under `count_model` in
+`data/calibration/detection_range.json`, regenerated with the calibration;
+plot `data/calibration/count_model.png`). Both pipelines replace the miss
+update by `update_after_look` after **every** look that does not reach the
+threshold (n = 0 included); reaching the threshold still stops the search
+and hands off to D-017 without a belief update. Method A stays audio-free
+(tested). Each update is logged:
+`Step NN (update): count-aware (D-030), n=X[ PARTIAL SIGHTING] | belief on
+observed cells a -> b`, and the search summary counts the partial sightings.
+
+For a look with n red pixels, cell c gets the likelihood
+
+- c **observed** (in the frustum and reached by the depth image, D-023):
+  `(1 − 0.05) · p_count(n | d_c) + 0.05 · p_false(n)`;
+- c **not observed** (out of view, hidden, dropped out, beyond range):
+  `p_false(n)`;
+
+then b ← b · L, normalised. `p_count`: n = round(X), ln X ~ Normal(ln(k ·
+d^−α), σ²) (3 parameters per sensor condition, maximum likelihood over all
+calibration samples). `p_false`: no phone in view gives n = 0 with
+probability 1 − ε, else n uniform on 1..100. The per-run threshold does not
+enter: the observation n already implies n < T. With n = 0 a well-observed
+near cell is multiplied by 0.05 relative to unseen cells, the same factor as
+the D-023/D-024 miss update (tested).
+
+Provisional choices (**need team confirmation**):
+
+| Choice | Picked | Alternatives |
+|---|---|---|
+| Count spread | **log-normal** on the count, rounded (`count_model_form` in the JSON) | negative binomial; Poisson (far too narrow: the scatter comes from viewing angle and surface, not shot noise) |
+| Count-vs-distance form | **k · d^−α**, as decided | hurdle / zero-inflated: + logistic P(n = 0 \| d) (+2 numbers per level, fixes the haze misfit below); physics form μ_clear(d) · F(e^−βd) with one shared F; lookup table (rejected by the decision) |
+| False-red rate ε | **0.01** (`FALSE_RED_RATE`): 0 red pixels in 200 phone-hidden calibration views (rule of three: ≤ 1.5 %), rounded down | 0.001 (more trust in partial sightings); per-layout background check (D-027) |
+| False-red counts | **uniform on 1..100** (`FALSE_RED_MAX_COUNT`) | geometric (small counts likelier) |
+| Floor (model mismatch) | **0.05 = 1 − MAX_DETECT**, so n = 0 reproduces the old miss factor | none (a cell could be ruled out by one look); larger floor |
+| "Observed" | D-023's single-pixel reached test, NaN dropouts = not observed | any valid pixel in a small window reaches the cell (see Worries) |
+
+**Fit per sensor condition** (k in px, d in m; `neg_log_lik_per_sample`
+in the JSON):
+
+| Condition | k | α | σ | Median count, measured → model (1 / 1.5 / 2 / 3 m) | P(n = 0), measured → model, worst bin |
+|---|---|---|---|---|---|
+| clear | 386.8 | 2.42 | 0.29 | 351 / 142 / 75 / 30 → 387 / 145 / 72 / 27 | 0 → 0 everywhere |
+| smoke 0.3 | 572.7 | 3.85 | 0.53 | 343 / 132 / 39 / 10 → 573 / 120 / 40 / 8 | 0.84 → 0.05 at 5 m |
+| smoke 0.6 | 749.8 | 7.05 | 1.29 | 208 / 43 / 18.5 / 0 → 750 / 43 / 5.7 / 0.3 | 1.0 → 0.45 at 2.75 m |
+| smoke 0.9 | 293.2 | 10.9 | 1.67 | 100 / 25 / 0 / 0 → 293 / 3.6 / 0.15 / 0 | 0.6 → 0.43 at 1.75 m; 1.0 → 0.76 at 2 m |
+
+Clear air (and every blur condition) follows the power law closely. **Under
+haze it does not**: the phone's pixels leave the red mask in two steps and
+then the count drops to 0, so one power law with a wide spread is off by up
+to a factor 6 in the median count (5–300 px range) and in P(n = 0) by up to
+0.55 (smoke 0.6) and 0.78 (smoke 0.3, at 5 m). Effect on the update: for
+n = 0, the model is **too cautious** where measured counts are always 0 (it
+lowers cells at 2.75–3 m in smoke 0.6 by ×0.48–0.66 instead of not at all,
+and at 4.5–5 m in smoke 0.3 by ×0.06–0.10 instead of ×0.26–0.85), and
+slightly over-cautious near the edge of the range (smoke 0.9 at 1.5 m: ×0.17
+instead of ×0.05). The strict xfail
+`test_count_models_fit_every_smoke_level_closely` documents this. If it
+matters, the hurdle form above is the smallest fix.
+
+**Before / after** (phone at (2.85, −0.3), yaw 20°; seeds 0–4; default steps
+(30 vision-only, 15 audio-visual); 5 runs in parallel in Docker; before =
+`00c9ddd`, after = this change; time-to-grasp is the mean over successes;
+partial sighting = a look with 0 < n < T; "next" = what the following look
+saw):
+
+| | Before (`00c9ddd`), smoke 0 | After, smoke 0 | After, smoke 0.6 | After, smoke 0.9 |
+|---|---|---|---|---|
+| **Vision-only**: detected / success | 5 / 5, 5 / 5 | 5 / 5, 5 / 5 | 2 / 5, 2 / 5 | 2 / 5, 1 / 5 |
+| mean time-to-grasp | 83.7 s | **72.8 s** | 103.0 s | 73.2 s |
+| views (seeds 0–4) | 23.8 (25, 22, 25, 25, 22) | **12.0** (12 × 5) | 29.2 (30, 30, 30, 30, 26) | 24.6 (30, 16, 30, 17, 30) |
+| wall time per run | 59–60 s | 55–58 s | 12–86 s | 10–58 s |
+| partial sightings (runs) | 8 (5) | 0 | 18 (4) | 4 (2) |
+| next look after a partial | 2 detect, 3 partial, 3 zero | — | 1 detect, 10 partial, 5 zero, 2 last look | 3 zero, 1 partial |
+| **Audio-visual**: detected / success | 5 / 5, 5 / 5 | 4 / 5, 4 / 5 | 4 / 5, 3 / 5 | 5 / 5, 4 / 5 |
+| mean time-to-grasp | 59.2 s | 59.1 s | 53.4 s | 57.4 s |
+| views | 7.4 (5, 5, 11, 10, 6) | 6.6 (11, 5, 4, 7, 6) | 8.4 (9, 6, 7, 14, 6) | 7.2 (6, 6, 7, 11, 6) |
+| wall time per run | 44–57 s | 12–65 s | 6–49 s | 5–43 s |
+| partial sightings (runs) | 6 (4) | 6 (1) | 7 (3) | 0 |
+| next look after a partial | 3 detect, 2 partial, 1 zero | 1 detect, 5 partial | 4 partial, 2 zero, 1 last look | — |
+
+What happened:
+- *Clear air, vision-only, twice as fast.* A look with n = 0 now rules out
+  every reached cell out to 5 m by ×0.05, because in clear air a phone at
+  5 m still gives about 8 red pixels (measured: never 0). The old binary
+  model only counted views up to 3.06 m. Same detection pose for all seeds
+  (the search is deterministic apart from the threshold).
+- *Partial sightings now pull the robot in.* E.g. vision-only smoke 0.6
+  seed 2: looks 26–28 saw 18, 23, 32 px; belief on the observed cells went
+  0.015 → 0.36, 0.12 → 0.93, 0.18 → 0.95 and the robot moved toward the
+  phone each time; look 30 saw 71 / 87 px and the run ran out of steps.
+  Smoke 0.6 seeds 1 and 4 detected after 8 and 4 partial sightings.
+- *Vision-only failures under smoke are step-limited.* All 6 vision-only
+  "not detected" runs used their 30 steps. The vision-only pipeline sweeps
+  2 × 2 room sectors, nearest first, at most 7 looks per sector
+  (`MAX_STEPS_PER_GRID` in `visual_fetch.py`; this sweep is not described in
+  D-020), and a sector left after 7 looks is never revisited. With a 1.2–1.5
+  m detection range, 7 looks in the phone's sector are often not enough
+  (smoke 0.9 seeds 0, 2, 4: no red pixel in 30 looks).
+- *Three failures after detection* (audio-visual smoke 0.6 seed 4 and 0.9
+  seed 4, vision-only 0.9 seed 3) are **not caused by smoke**: all three
+  detected from (3.5, 0, π). In every search image the bottom-left corner
+  of the depth image holds something 0.10–0.12 m from the camera (at the
+  0.1 m near clipping plane; probably part of the robot) that the colour
+  image does not show. From that pose the phone appears in the colour image
+  right there, so 197 of its 270 red pixels (clear air) get a depth of
+  about 0.1 m, and the D-017 handoff puts the approach target at
+  (3.12, −0.07, 0.80) instead of on the table → "no reachable wrist-camera
+  view". With the phone elsewhere those pixels are not red. Pre-existing
+  (D-016/D-017), only exposed because the new belief chooses that pose. Not
+  fixed here; a simple guard is to drop red pixels whose depth is within
+  the robot's own body (e.g. < 0.2 m) in both the count and the handoff.
+- *Audio-visual clear air seed 3* failed in search: 8 of its 15 steps went to
+  candidate views the planner could not reach (each failed plan uses a step
+  and bans the view). Pre-existing behaviour, new path.
+- *Audio-visual smoke 0.6 seed 3* ran out of its 15 steps with partial
+  sightings of 32, 76, 43, 79 px against a threshold of 85 on its last four
+  looks.
+Five seeds at one phone pose: this checks the mechanism, not the method
+comparison. Logs: the agent's scratchpad (`agent4b/before/`, `agent4b/after/`),
+not committed.
+
+**Worries (not changed):**
+- *Dropouts and the reached test.* At smoke 0.9 about 70 % of the cells a
+  clear look reaches within 1.5 m are not "reached" under haze (table under
+  D-029), so they get the unseen likelihood. For n = 0 this only slows the
+  search. For a partial sighting it also hurts: if the phone's own pixel
+  dropped out, the phone's cell is treated as unseen and loses belief
+  against reached cells at the same distance. Option: count a cell as
+  reached if any valid pixel in a small window (e.g. 5 × 5) reaches it
+  (dropouts are independent, so P(all 25 dropped) is tiny).
+- *D-017 handoff under smoke:* it needs ≥ 20 red pixels **with depth**. At
+  smoke 0.9, t(1.25 m) = 0.32, so a detection at the edge of the range keeps
+  about a third of its red pixels' depth. Not hit in the batch (the fewest
+  was 23 points).
+- The clear-air "rule out to 5 m" relies on the D-023 occlusion test being
+  right; a phone hidden behind something the map does not know about is
+  ruled out just as fast.
+
 ## Planned experiments (to revisit once real challenges show up)
 
 These choices were made to make progress. Jhanny noted that, since this is
 an experiment, we should test alternatives when we hit real problems:
 
-**Status 2026-12-03:** only E-9 has a runner (`wimp/adding_noise/run_trials.py`);
+**Status 2026-12-03:** only E-9 has a runner (`wimp/adding_noise/run_trials.py`;
+since D-029, 2026-12-04, its default is the main smoke-level comparison and E-9 is `--experiment blur`);
 no results are committed yet. All others are not started; E-5 waits on
 OPEN-1. Each run prints one `TRIAL_METRICS` line with `success`,
 `time_to_grasp_s`, `viewpoints_visited`, `phone_detected`. Of the proposal's
@@ -1152,8 +1411,10 @@ and phone within 3 cm of the pads).
   fresh-audio local-view ranking for camera visibility, grasp success, and
   lift success. If the bounded local search does not help, test a richer
   reachable-view utility model.
-- **E-9 Blur-based smoke proxies:** implemented in
-  `wimp/adding_noise/run_trials.py`. Compare the clear baseline with depth,
+- **E-9 Blur-based smoke proxies** — *side experiment since D-029*
+  (2026-12-04): smoke is now the D-029 haze, and `run_trials` runs the smoke
+  levels by default; the blur conditions below need `--experiment blur`.
+  Implemented in `wimp/adding_noise/run_trials.py`. Compare the clear baseline with depth,
   color, and both-channel blur at three sigma levels with one kernel size.
   The runner defaults to 50 paired trials per visual/audio-visual condition;
   report detection and grasp success, time-to-grasp, and viewpoints.
@@ -1206,9 +1467,20 @@ and phone within 3 cm of the pads).
   `data/calibration/detection_range.json`, `by_threshold`); (b) per-surface
   fits; (c) the count model n(d) ∝ d^−2.4 with log-normal scatter instead
   of the piecewise-linear form (fixes the σ 1.5 tail); (d) a count-aware
-  belief update for partial sightings (D-024 options). Report detection
-  rate, looks and time to detection per E-9 condition. Re-run
+  belief update for partial sightings (D-024 options). *(c) and (d) are
+  now the default (D-030, 2026-12-04); per-threshold and per-surface fits
+  remain.* Report detection rate, looks and time to detection per smoke
+  level. Re-run
   `python -m wimp.calibrate_detection` on each D-027 layout first.
+- **E-18 Calibrate in one room, test in others (D-024, D-030, D-027)** —
+  *only with extra time*. Calibrate the detection model in the reference
+  room only and run the randomized layouts without re-calibrating, to check
+  that a sensor model measured in the test room does not flatter the
+  results. Check first whether the concern is real.
+- **E-19 Smoke-aware vs smoke-unaware planner (D-024)** — *only with extra
+  time*. The planner currently knows the trial's smoke level. Compare with a
+  planner that always uses the clear-air model, to see how much that
+  assumption matters.
 
 ---
 

@@ -10,8 +10,9 @@ audio-visual fetch demos use rendered red-pixel detection for search and a
 modeled wrist RGB-D observation to estimate grasp geometry. Visual search
 remains visual-only; audio-visual search uses its fused location belief.
 These search-to-grasp paths are experimental and are still being
-validated. Gaussian-blur smoke proxies and a paired-trial runner are
-implemented as experimental tools. Every robotics design choice and its
+validated. Smoke is simulated as distance-based haze on the cameras
+(D-029), and a paired-trial runner compares the two methods over the smoke
+levels 0 / 0.3 / 0.6 / 0.9. Every robotics design choice and its
 reasoning is in [`docs/DECISIONS.md`](docs/DECISIONS.md).
 
 ---
@@ -129,7 +130,21 @@ y in [-0.55, 0.55] (the table top spans x 2.5–3.1, y −0.6–0.6, z = 0.45).
 ```sh
 python -m wimp.visual_fetch --steps 30
 python -m wimp.audio_visual_fetch --steps 15
+python -m wimp.visual_fetch --smoke 0.6          # smoke level 0 (default) .. 1 (D-029)
 python -m wimp.visual_fetch --car --radius 0.6   # car-like base instead of skid-steer
+```
+
+`--smoke LEVEL` hazes both cameras (search and wrist): each pixel fades
+toward smoke grey with its distance, and its depth return drops out with
+the same probability (D-029). Audio is unaffected. `--show-camera` saves
+every search-camera image to `outputs/<demo>_camera_smoke<LEVEL>/look_NN.png`
+and adds the looks to Meshcat as coloured point clouds (`camera/look_NN`,
+only the last one visible; toggle the others in the Meshcat tree). To see
+the smoke, compare
+
+```sh
+./docker_run.sh python -m wimp.visual_fetch --smoke 0 --show-camera --wait
+./docker_run.sh python -m wimp.visual_fetch --smoke 0.9 --show-camera --wait
 ```
 
 Both use the skid-steer base planner by default (D-028); `--car` selects the
@@ -138,8 +153,12 @@ Each run prints `BASE_MOTION` lines (search phase and whole run): total yaw
 turned, distance driven, peak speeds, and `ok` = continuous and within the
 base speed limits.
 
-Each demo keeps its own belief during search. Once the red-pixel threshold is
-reached, NBV stops and the detected red pixels with valid depth estimate a
+Each demo keeps its own belief during search. After every look that does
+not reach the red-pixel threshold, the belief is updated with the likelihood
+of the red-pixel count actually seen (D-030): no red lowers the cells the
+camera saw, and a few red pixels (a partial sighting, logged as
+`PARTIAL SIGHTING`) raise the cells at the distance that explains them.
+Once the red-pixel threshold is reached, NBV stops and the detected red pixels with valid depth estimate a
 coarse world location for a reachable top-down wrist-camera view. The wrist
 camera's RGB-D cloud then estimates the phone's center and yaw before
 generating grasps. The audio-visual demo also takes one fresh microphone
@@ -150,13 +169,15 @@ The audio-visual demo additionally uses its existing synthetic audio
 measurements during search; the visual demo does not use audio. The modeled
 camera and renderer are simulation stand-ins, not live ZED hardware.
 
-### Blur-proxy controlled comparison
+### Smoke experiment (paired trials)
 
-The `wimp.adding_noise` experiment applies a spatial Gaussian blur to the
-rendered virtual ZED RGB frame, depth frame, or both. This is an image-space
-proxy for smoke, not a physical smoke or scattering simulation. The same blur
-configuration is applied to the search camera and wrist camera. Invalid depth
-pixels remain invalid; valid depth is blurred without spreading invalid values.
+Smoke is distance-based haze on the rendered search and wrist cameras
+(D-029, `wimp/adding_noise/smoke.py`): a pixel whose surface is `d` metres
+away keeps the fraction `t = exp(-density * d)` of its colour and turns grey
+for the rest, and its depth return drops out (no data) with probability
+`1 - t`. The density is the smoke level per metre (level 0.9 = 0.9 / m), so
+far objects lose their colour first and the phone's detection range shrinks
+with smoke (clear air: up to about 3 m; smoke 0.9: about 1.5 m).
 
 Run the full paired experiment inside Docker:
 
@@ -165,11 +186,10 @@ Run the full paired experiment inside Docker:
 ```
 
 By default this runs **50 paired trials** for visual-only and audio-visual
-search on a shared set of coffee-table phone poses. It compares a clear
-baseline plus color-only, depth-only, and combined blur at sigma values
-`0.5`, `1.0`, and `1.5` pixels, all with the same `5 x 5` kernel. That is
-1,000 fetch runs in total. Results are saved incrementally under a
-timestamped `outputs/adding_noise/` folder:
+search on a shared set of coffee-table phone poses at the smoke levels
+`0`, `0.3`, `0.6` and `0.9` (400 fetch runs; `--smoke-levels` picks other
+levels). Results are saved incrementally under a timestamped
+`outputs/adding_noise/` folder:
 
 - `trials.csv`: one row per method, condition, and trial, including detection,
   grasp/lift success, simulated time-to-grasp, viewpoint count, and wall time.
@@ -178,24 +198,34 @@ timestamped `outputs/adding_noise/` folder:
 - `logs/`: full output from each run, including failure diagnostics.
 
 Use `--dry-run` to list the planned conditions without running them. The
-channel modes, sigma levels, kernel size, trial count, methods, search-step
-limit, and per-run timeout are configurable. A timeout is recorded as a
-non-successful trial, so inspect its log before interpreting condition
-success rates:
+trial count, methods, search-step limit, and per-run timeout are
+configurable. A timeout is recorded as a non-successful trial, so inspect its
+log before interpreting condition success rates.
+
+**Side experiment: Gaussian-blur proxies (E-9).** Before D-029, smoke was
+approximated by blurring the colour image, the depth image, or both. That
+proxy is kept as a side experiment (`--experiment blur`): a clear baseline
+plus colour-only, depth-only and combined blur at sigma `0.5`, `1.0` and
+`1.5` pixels with a `5 x 5` kernel (1,000 runs at 50 trials). Blur turned
+out not to be a "more smoke = harder" axis (it helps the red detector; see
+D-024 in `docs/DECISIONS.md`).
 
 ```sh
-./docker_run.sh python -m wimp.adding_noise.run_trials \
+./docker_run.sh python -m wimp.adding_noise.run_trials --experiment blur \
   --trials 50 --modes color depth both --sigmas 0.5 1.0 1.5 \
   --kernel-size 5 --steps 30
 ```
 
-**The planner knows the trial's blur level (D-024).** Each fetch run picks
-the viewpoint planner's detection-range model (full / zero detection range,
-maximum detection probability) for its `--blur-*` setting from
-`data/calibration/detection_range.json` and prints it (`Detection model
-(D-024, blur ...)`). Those values are measured, not guessed: regenerate them
-(about 5 minutes; needed after changing the camera, the red-pixel detector,
-the room, or to add a blur level) with
+**The planner knows the trial's smoke level (D-024, D-030).** Each fetch run
+picks the viewpoint planner's detection-range model (full / zero detection
+range, maximum detection probability) and the red-pixel count model used by
+the belief update (median count `k * d^-alpha`, log-normal spread `sigma`)
+for its `--smoke` / `--blur-*` setting from
+`data/calibration/detection_range.json` and prints both (`Detection model
+(D-024, blur ..., smoke ...)`, `Count model (D-030): ...`). Those values are
+measured, not guessed: regenerate them (about 5 minutes; needed after
+changing the camera, the red-pixel detector, the room, the smoke model, or
+to add a smoke or blur level) with
 
 ```sh
 ./docker_run.sh python -m wimp.calibrate_detection
@@ -203,15 +233,17 @@ the room, or to add a blur level) with
 
 It renders the search camera at many poses around the phone (floor and
 furniture tops, 0.6–5 m, several bearings and phone yaws, clear line of
-sight), counts red pixels under every blur condition, and writes
-`detection_counts.csv` (raw counts), `detection_range.json` (fitted
-parameters) and `detection_range.png` (hit rate vs distance with the fits).
-A run with a blur condition that was not calibrated stops with an error.
+sight), counts red pixels under every smoke level and blur condition, and
+writes `detection_counts.csv` (raw counts), `detection_range.json` (fitted
+parameters), `detection_range.png` (hit rate vs distance with the fits) and
+`count_model.png` (red-pixel counts vs distance with the count-model fits).
+A run with a smoke level or blur condition that was not calibrated stops
+with an error.
 
 The default experiment is intentionally substantial: use `--trials 1` or
-select one method/mode to smoke-test a configuration before starting all
-1,000 runs. The same seed and phone pose are reused across methods and blur
-conditions for each trial index, enabling paired comparisons.
+select one method to try a configuration before starting all runs. The same
+seed and phone pose are reused across methods and conditions for each trial
+index, enabling paired comparisons.
 
 ### Drive to a goal (base navigation only)
 
@@ -298,7 +330,8 @@ Enter in the terminal to quit.
 | `wimp/sim.py` | Physics simulation with joint PD control; `concat_base` joins base trajectories without yaw jumps. |
 | `wimp/visual_fetch.py`, `wimp/audio_visual_fetch.py`, `wimp/fetch_timeline.py` | The two search-and-fetch methods (A: vision only, B: audio + vision) and their shared execution timeline. |
 | `wimp/perception/zed_detector.py` | Rendered RGB red-pixel detector using a virtual stand-in at the NBV camera pose. |
-| `wimp/calibrate_detection.py`, `data/calibration/` | D-024: measures the detector's hit rate vs distance per blur condition and fits the planner's detection range; the fitted JSON is what the planner loads. |
+| `wimp/calibrate_detection.py`, `data/calibration/` | D-024 / D-030: measures the detector's red-pixel counts and hit rate vs distance per smoke level and blur condition, and fits the planner's detection range and the belief update's count model; the fitted JSON is what the planner loads. |
+| `wimp/adding_noise/` | `smoke.py` (D-029 haze on both cameras), `blur.py` (E-9 blur proxy), `run_trials.py` (paired-trial experiment runner). |
 | `wimp/fetch_phone.py`, `wimp/drive_to_goal.py` | The demos above. |
 | `view_robot.py` | Robot model viewer. |
 | `tests/` | Unit tests. |

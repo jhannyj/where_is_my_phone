@@ -1,11 +1,12 @@
-"""D-024: the planner's detection-range model is calibrated per blur
-condition against the rendered red-pixel detector.
+"""D-024 / D-029 / D-030: the planner's detection-range model and the belief
+update's red-pixel count model are calibrated per sensor condition (smoke
+level, blur) against the rendered red-pixel detector.
 
 Data: data/calibration/ (detection_counts.csv = raw red-pixel counts,
 detection_range.json = fitted parameters loaded by the planner), written by
 ``python -m wimp.calibrate_detection``. These tests check that the saved
 calibration covers every run_trials condition, that the planner loads the
-right entry, that the fit matches the saved measurements, and the helper
+right entry, that the fits match the saved measurements, and the helper
 geometry of the calibration script (no rendering here).
 """
 
@@ -23,8 +24,10 @@ from wimp.adding_noise.run_trials import (
     BLUR_MODES,
     DEFAULT_KERNEL_SIZE,
     DEFAULT_SIGMAS,
+    DEFAULT_SMOKE_LEVELS,
     build_conditions,
 )
+from wimp.adding_noise.smoke import SmokeConfig
 from wimp.perception.zed_detector import RED_PIXEL_THRESHOLD_RANGE
 
 JSON_PATH = nbv.DETECTION_CALIBRATION
@@ -70,11 +73,31 @@ def test_calibration_json_has_every_run_trials_condition(calibration, by_key):
     assert calibration["detector"]["threshold_range"] == list(RED_PIXEL_THRESHOLD_RANGE)
 
 
+def test_calibration_json_has_every_smoke_level(calibration, by_key):
+    """D-029: the run_trials default conditions (smoke levels) are all
+    calibrated, for the same haze model as the code now."""
+    keys = {nbv.sensor_condition_key(None, SmokeConfig(l)) for l in DEFAULT_SMOKE_LEVELS}
+    assert keys == {"none", "smoke0.3", "smoke0.6", "smoke0.9"}
+    assert keys <= set(by_key)
+    assert calibration["smoke"] == nbv.smoke_signature()
+    assert os.path.exists(os.path.join(CAL_DIR, cal.COUNT_PLOT_PNG))
+    for key in keys:
+        assert by_key[key]["count_model"]["sigma"] > 0
+    # Haze can never create red: no red pixel with the phone hidden.
+    for key in keys:
+        assert calibration["background"]["max_red_px"][key] == 0
+
+
 def test_planner_picks_the_entry_of_its_blur_config(by_key):
     for key, c in by_key.items():
-        m = nbv.detection_model(_config(c["mode"], c["sigma"], c["kernel_size"]))
+        m = nbv.detection_model(_config(c["mode"], c["sigma"], c["kernel_size"]),
+                                smoke=c.get("smoke", 0.0))
         assert (m.full_range, m.zero_range, m.max_detect) == (
             c["full_range"], c["zero_range"], c["max_detect"])
+        cm = nbv.count_model(_config(c["mode"], c["sigma"], c["kernel_size"]),
+                             smoke=c.get("smoke", 0.0))
+        assert (cm.k, cm.alpha, cm.sigma) == tuple(
+            c["count_model"][p] for p in ("k", "alpha", "sigma"))
     clear = nbv.detection_model(RgbdBlurConfig())
     assert nbv.detection_model(None) == clear
     assert nbv.detection_model(RgbdBlurConfig("none", 0.0, 3)) == clear   # kernel irrelevant
@@ -86,6 +109,16 @@ def test_planner_picks_the_entry_of_its_blur_config(by_key):
         nbv.detection_model(RgbdBlurConfig("color", 2.5, 5))
     with pytest.raises(KeyError):
         nbv.detection_model(RgbdBlurConfig("color", 1.0, 7))
+    # Smoke: the planner picks its level's entry; uncalibrated levels and
+    # smoke + blur combinations are refused.
+    assert nbv.detection_model(smoke=0.6) == nbv.DetectionModel(
+        by_key["smoke0.6"]["full_range"], by_key["smoke0.6"]["zero_range"],
+        by_key["smoke0.6"]["max_detect"])
+    assert nbv.detection_model(smoke=SmokeConfig(0.0)) == clear
+    with pytest.raises(KeyError, match="calibrate_detection"):
+        nbv.detection_model(smoke=0.5)
+    with pytest.raises(KeyError):
+        nbv.count_model(RgbdBlurConfig("color", 1.0, 5), smoke=0.3)
 
 
 def test_stale_calibration_is_refused(tmp_path, calibration):
@@ -97,6 +130,17 @@ def test_stale_calibration_is_refused(tmp_path, calibration):
         path.write_text(json.dumps(stale))
         with pytest.raises(ValueError, match=field):
             nbv.detection_model(None, path=str(path))
+    # A smoke calibration made for another haze model is refused for smoke
+    # trials (clear-air and blur entries do not depend on it).
+    stale = dict(calibration)
+    stale["smoke"] = {**calibration["smoke"], "grey": 200}
+    path = tmp_path / "smoke.json"
+    path.write_text(json.dumps(stale))
+    with pytest.raises(ValueError, match="smoke"):
+        nbv.detection_model(None, path=str(path), smoke=0.3)
+    with pytest.raises(ValueError, match="smoke"):
+        nbv.count_model(smoke=0.9, path=str(path))
+    assert nbv.detection_model(None, path=str(path)) == nbv.detection_model()
 
 
 def test_depth_blur_leaves_the_detection_range_unchanged(by_key):
@@ -124,6 +168,103 @@ def test_more_blur_never_extends_detection_range(by_key):
         for less, more in zip(seq, seq[1:]):
             assert more["zero_range"] <= less["zero_range"] + 1e-9
             assert more["full_range"] <= less["full_range"] + 1e-9
+
+
+def _smoke_entries(by_key):
+    return [by_key[nbv.sensor_condition_key(None, SmokeConfig(l))]
+            for l in sorted(DEFAULT_SMOKE_LEVELS)]
+
+
+def test_more_smoke_never_extends_detection_range(by_key):
+    """D-029: with distance-based haze, more smoke means a shorter detection
+    range: the measured hit rate never rises with the smoke level at any
+    distance, and the fitted planner model's zero range and 50 % range
+    shrink strictly. (The linear form's knee, full_range, is 1.69 m at
+    smoke 0.3 vs 1.57 m in clear air because the smoke curve is steeper; the
+    fitted curves cross by less than the fit's own error, checked below.)"""
+    seq = _smoke_entries(by_key)
+    x = np.linspace(0.0, 5.5, 551)
+    for less, more in zip(seq, seq[1:]):
+        assert more["zero_range"] < less["zero_range"]
+        assert _d50(more) < _d50(less)
+        rates = np.array([less["binned"]["hit_rate"], more["binned"]["hit_rate"]])
+        assert np.all(rates[1] <= rates[0] + 1e-9)
+        p_less = cal.piecewise_linear(x, less["full_range"], less["zero_range"], less["max_detect"])
+        p_more = cal.piecewise_linear(x, more["full_range"], more["zero_range"], more["max_detect"])
+        assert np.max(p_more - p_less) <= 0.10
+    # Smoke 0.9 still allows detection at close range (D-029 design target).
+    assert seq[-1]["binned"]["hit_rate"][seq[-1]["binned"]["distance_m"].index(1.0)] >= 0.8
+
+
+def _d50(entry):
+    """Distance where the fitted planner model drops to 0.5."""
+    f, z, m = entry["full_range"], entry["zero_range"], entry["max_detect"]
+    return f + (z - f) * (1.0 - 0.5 / m)
+
+
+def test_more_smoke_never_adds_red_pixels_in_any_sample(counts):
+    """Per sample, not just per fit: haze with a smoke grey below the red
+    mask's intensity floor can only remove red pixels."""
+    rows, _ = counts
+    keys = ["none", "smoke0.3", "smoke0.6", "smoke0.9"]
+    n = np.array([[r["red_px_" + k] for k in keys] for r in rows])
+    assert np.all(np.diff(n, axis=1) <= 0)
+
+
+def _count_bins(rows, key):
+    d = np.round(np.array([r["distance_m"] for r in rows]), 2)
+    n = np.array([r["red_px_" + key] for r in rows])
+    return d, n, np.unique(d)
+
+
+def test_count_models_follow_the_measured_counts(counts, by_key):
+    """D-030 sanity check of the count models against the CSV. Clear air:
+    the power law fits tightly (median within 15 % at every distance, no
+    zero counts, exponent near the measured log-log slope 2.4). Smoke levels:
+    where every sample still shows the phone (and below 1.5 m) the model's
+    P(count = 0) is small, so a zero count near the robot is still strong
+    evidence; P(0) rises with distance."""
+    rows, _ = counts
+    m = nbv.count_model()
+    assert 2.0 <= m.alpha <= 3.0
+    d, n, levels = _count_bins(rows, "none")
+    for lv in levels:
+        sel = d == lv
+        assert np.all(n[sel] > 0)
+        assert float(m.pmf(0, lv)) < 1e-6
+        assert abs(np.log((np.median(n[sel]) + 0.5) / (m.median(lv) + 0.5))) <= np.log(1.15)
+    for c in _smoke_entries(by_key)[1:]:
+        m = nbv.count_model(smoke=c["smoke"])
+        d, n, levels = _count_bins(rows, c["key"])
+        p0 = np.array([float(m.pmf(0, lv)) for lv in levels])
+        assert np.all(np.diff(p0) >= 0)
+        for lv, p in zip(levels, p0):
+            if lv < 1.5 and np.all(n[d == lv] > 0):
+                assert p <= 0.15, (c["key"], lv, p)
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    "D-030 measurement (2026-12-04): under D-029 haze the red-pixel count does "
+    "not follow one power law k d^-alpha: the phone's darker pixels leave the "
+    "red mask at about density x distance = 0.56 and its brightest ones at about "
+    "1.6, so counts fall in two steps and then stop. The fitted power law with a "
+    "wide log-normal spread is off by up to a factor 6 in the median count (in "
+    "the 5-300 px range) and by up to 0.55-0.78 in P(count = 0) "
+    "(data/calibration/count_model.png). Strict: if a "
+    "count model fits every smoke level this closely, remove the xfail and "
+    "update D-030."))
+def test_count_models_fit_every_smoke_level_closely(counts, by_key):
+    rows, _ = counts
+    for c in _smoke_entries(by_key)[1:]:
+        m = nbv.count_model(smoke=c["smoke"])
+        d, n, levels = _count_bins(rows, c["key"])
+        for lv in levels:
+            sel = d == lv
+            assert abs(float(m.pmf(0, lv)) - np.mean(n[sel] == 0)) <= 0.2, (c["key"], lv)
+            med = np.median(n[sel])
+            if 5 <= med <= 300:
+                assert abs(np.log((med + 0.5) / (m.median(lv) + 0.5))) <= np.log(2.0), (
+                    c["key"], lv)
 
 
 def test_csv_covers_both_surfaces_distances_bearings_and_yaws(counts, calibration):
@@ -169,6 +310,9 @@ def test_refitting_the_saved_counts_reproduces_the_saved_parameters(counts, cali
     for c in refit:
         for p in ("full_range", "zero_range", "max_detect"):
             assert c[p] == pytest.approx(saved[c["key"]][p], abs=1e-9), (c["key"], p)
+        for p in ("k", "alpha", "sigma"):
+            assert c["count_model"][p] == pytest.approx(
+                saved[c["key"]]["count_model"][p], rel=1e-3), (c["key"], p)
 
 
 # ------------------------------------------------------------ fitting helpers
@@ -203,6 +347,22 @@ def test_fit_condition_caps_max_detect_and_fits_thresholds():
     # A higher threshold needs the phone closer.
     zs = [res["by_threshold"][t]["zero_range"] for t in ("20", "60", "100")]
     assert zs[0] > zs[1] > zs[2]
+
+
+def test_fit_count_model_recovers_known_parameters():
+    rng = np.random.default_rng(0)
+    d = np.repeat(np.arange(0.75, 5.01, 0.25), 60)
+    k, alpha, sigma = 300.0, 2.4, 0.5
+    n = np.round(k * d ** -alpha * np.exp(rng.normal(0, sigma, len(d))))
+    fit = cal.fit_count_model(d, n)
+    assert fit["k"] == pytest.approx(k, rel=0.1)
+    assert fit["alpha"] == pytest.approx(alpha, abs=0.1)
+    assert fit["sigma"] == pytest.approx(sigma, abs=0.05)
+    # The log-pmf agrees with the planner's CountModel.pmf.
+    m = nbv.CountModel(k, alpha, sigma)
+    for count in (0, 1, 7, 40, 400):
+        np.testing.assert_allclose(np.exp(cal.count_logpmf(count, d[:5], k, alpha, sigma)),
+                                   m.pmf(count, d[:5]), rtol=1e-6, atol=1e-300)
 
 
 # ------------------------------------------------------------ pose helpers

@@ -56,10 +56,12 @@ presented.
 Simplifications so far: the robot knows its own pose exactly (no vSLAM;
 D-010), and it plans base and arm motion against the full known scene, not
 the voxel map (OPEN-1; the voxel map built during search is used only for
-viewpoint occlusion, D-023). Smoke is modeled as image blur (E-9).
+viewpoint occlusion, D-023). Smoke is distance-based haze on both cameras
+(D-029, `--smoke LEVEL`); the old image-blur proxy is a side experiment (E-9).
 
-Status 2026-12-03: `wimp.adding_noise.run_trials` runs paired 50-trial
-comparisons over blur conditions; no results committed yet. The "fraction of
+Status 2026-12-04: `wimp.adding_noise.run_trials` runs paired 50-trial
+comparisons over the smoke levels 0 / 0.3 / 0.6 / 0.9 (`--experiment blur`
+for the E-9 blur proxies); no results committed yet. The "fraction of
 room explored" metric is not logged yet. D-019 to D-022 were recorded after
 the fact and need their authors to confirm.
 
@@ -87,8 +89,9 @@ the fact and need their authors to confirm.
   (antipodal sampling, floating-gripper filter, IK / diff IK, base
   placement), `sim.py` (simulation + PD control), `drive_to_goal.py` and
   `fetch_phone.py` (demos; fetch_phone = known-pose grasp-and-lift),
-  `calibrate_detection.py` (D-024: detector hit rate vs distance per blur
-  level -> the planner's detection range).
+  `calibrate_detection.py` (D-024 / D-030: detector hit rate and red-pixel
+  counts vs distance per smoke level and blur condition -> the planner's
+  detection range and the belief update's count model).
   `planning/car_base_planner.py` + `reeds_shepp.py` (car-like base planner,
   D-022, selected with `--car`; skid-steer is the default, D-028),
   `planning/conservative_base_map.py`.
@@ -101,7 +104,8 @@ the fact and need their authors to confirm.
   visibility, D-023) on top of `voxel_map_*.py` (voxel map core; base and arm
   planning do not use it). `visual_fetch.py` (method A), `audio_visual_fetch.py`
   (method B), `audio_fetch.py` (audio-only demo). `adding_noise/`
-  (`blur.py` smoke proxy, `run_trials.py` experiment runner; each run prints
+  (`smoke.py` D-029 haze, `blur.py` E-9 blur proxy, `run_trials.py`
+  experiment runner; each run prints
   a `TRIAL_METRICS {json}` line). Replays and outputs go to `outputs/`
   (gitignored).
 - `data/calibration/` — versioned calibration data the code loads

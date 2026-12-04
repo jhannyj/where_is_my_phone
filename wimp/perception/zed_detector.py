@@ -20,6 +20,14 @@ from pydrake.all import (
 
 from wimp import scene
 from wimp.adding_noise.blur import RgbdBlurConfig, blur_color, blur_depth
+from wimp.adding_noise.smoke import (
+    SEARCH_CAMERA_STREAM,
+    apply_smoke,
+    as_smoke,
+    haze_color,
+    ray_length_factor,
+    smoke_rng,
+)
 from wimp.search_voxel_map import SearchView
 from wimp.voxel_map_functions import (
     robot_collision_geometries,
@@ -78,16 +86,24 @@ def draw_red_pixel_threshold(
 
 
 class VirtualZedRedPixelDetector:
-    """Render NBV's base-mounted virtual camera as a temporary ZED stand-in."""
+    """Render NBV's base-mounted virtual camera as a temporary ZED stand-in.
+
+    ``smoke`` (SmokeConfig or level, D-029) hazes every frame by distance and
+    drops depth returns, with dropouts drawn from the run's ``seed``;
+    ``blur`` (the E-9 proxy) is applied after the haze.
+    """
 
     def __init__(
         self,
         phone_pose=None,
         seed: int = 0,
         blur: RgbdBlurConfig = RgbdBlurConfig(),
+        smoke=None,
     ):
         self.minimum_red_pixels = draw_red_pixel_threshold(seed)
         self.blur = blur
+        self.smoke = as_smoke(smoke)
+        self.smoke_rng = smoke_rng(seed, SEARCH_CAMERA_STREAM)
 
         builder = DiagramBuilder()
         plant, scene_graph = AddMultibodyPlantSceneGraph(builder, time_step=1e-3)
@@ -100,6 +116,7 @@ class VirtualZedRedPixelDetector:
         )
 
         self.info = CameraInfo(width=IMG_W, height=IMG_H, fov_y=FOV_Y)
+        self.ray_factor = ray_length_factor(self.info)
         core = RenderCameraCore(
             "zed_renderer",
             self.info,
@@ -221,15 +238,27 @@ class VirtualZedRedPixelDetector:
         q[self.robot_indices.arm_q] = q_arm
         self.plant.SetPositions(self.plant_context, q)
 
-        color = self.camera.color_image_output_port().Eval(self.camera_context)
+        color = np.asarray(
+            self.camera.color_image_output_port().Eval(self.camera_context).data)
+        # The haze needs the true depth even when only colour is returned.
+        need_depth = include_depth or self.smoke.active
         depth = (
-            self.camera.depth_image_32F_output_port().Eval(self.camera_context)
-            if include_depth
+            np.asarray(self.camera.depth_image_32F_output_port().Eval(
+                self.camera_context).data)
+            if need_depth
             else None
         )
-        color = blur_color(np.asarray(color.data), self.blur)
-        if depth is not None:
-            depth = blur_depth(np.asarray(depth.data), self.blur)
+        # D-029: smoke (haze + depth dropouts) first, then the E-9 blur proxy.
+        if include_depth:
+            color, depth = apply_smoke(color, depth, self.smoke, self.smoke_rng,
+                                       self.ray_factor)
+        elif self.smoke.active:
+            color = haze_color(color, depth, self.smoke, self.ray_factor)
+        color = blur_color(color, self.blur)
+        if include_depth:
+            depth = blur_depth(depth, self.blur)
+        else:
+            depth = None
         X_WChassis = self.plant.CalcRelativeTransform(
             self.plant_context,
             self.plant.world_frame(),
@@ -239,8 +268,8 @@ class VirtualZedRedPixelDetector:
         return color, depth, X_WCamera
 
     def render(self, q_base: np.ndarray, q_arm: np.ndarray):
-        """One RGB-D frame after this detector's blur: (color (H, W, C)
-        array, depth (H, W) array in m, X_WCamera)."""
+        """One RGB-D frame after this detector's smoke and blur: (color
+        (H, W, C) array, depth (H, W) array in m, X_WCamera)."""
         color, depth, X_WCamera = self._capture(q_base, q_arm, include_depth=True)
         depth = np.asarray(depth, dtype=float)
         if depth.ndim == 3 and depth.shape[2] == 1:
@@ -263,9 +292,62 @@ class VirtualZedRedPixelDetector:
             X_WC=X_WCamera,
             info=self.info,
             robot_geometry_poses=robot_geometry_poses(body_poses, self.robot_geometries),
+            color=np.asarray(color),
         )
 
     def detects_phone(self, q_base: np.ndarray, q_arm: np.ndarray) -> tuple[bool, int]:
         """Return whether this frame passes the run's threshold and its red count."""
         red_pixels = self.count_red_pixels(q_base, q_arm)
         return red_pixels >= self.minimum_red_pixels, red_pixels
+
+
+# ------------------------------------------------------------------ display
+def search_view_cloud(view: SearchView, stride: int = 2):
+    """(xyz (N, 3), rgb (N, 3) uint8) of a look's pixels with a valid depth
+    return (every ``stride``-th pixel), coloured as the camera saw them
+    (after smoke / blur). Smoke dropouts (NaN) and no-return pixels are left
+    out. For display only."""
+    depth = np.asarray(view.depth, dtype=float)
+    sub = depth[::stride, ::stride]
+    with np.errstate(invalid="ignore"):
+        rows, cols = np.nonzero(np.isfinite(sub) & (sub > 0))
+    v, u = rows * stride, cols * stride
+    z = depth[v, u]
+    info = view.info
+    p_C = np.column_stack(((u - info.center_x()) * z / info.focal_x(),
+                           (v - info.center_y()) * z / info.focal_y(), z))
+    xyz = p_C @ view.X_WC.rotation().matrix().T + view.X_WC.translation()
+    if view.color is None:
+        rgb = np.full((len(z), 3), 200, dtype=np.uint8)
+    else:
+        rgb = np.asarray(view.color)[v, u, :3].astype(np.uint8)
+    return xyz, rgb
+
+
+def draw_search_views(meshcat, views, prefix: str = "camera") -> None:
+    """Each search look as a coloured point cloud under ``prefix/look_NN``
+    (only the last one visible; toggle the others in the Meshcat tree)."""
+    from pydrake.all import BaseField, Fields, PointCloud
+
+    for i, view in enumerate(views):
+        xyz, rgb = search_view_cloud(view)
+        pc = PointCloud(len(xyz), Fields(BaseField.kXYZs | BaseField.kRGBs))
+        pc.mutable_xyzs()[:] = xyz.T
+        pc.mutable_rgbs()[:] = rgb.T
+        path = f"{prefix}/look_{i + 1:02d}"
+        meshcat.SetObject(path, pc, point_size=0.02)
+        meshcat.SetProperty(path, "visible", i == len(views) - 1)
+
+
+def save_search_view_png(view: SearchView, path: str) -> None:
+    """Save a look's colour image (as the detector saw it) as a PNG."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.image
+
+    if view.color is None:
+        return
+    import os
+
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    matplotlib.image.imsave(path, np.ascontiguousarray(np.asarray(view.color)[:, :, :3]))

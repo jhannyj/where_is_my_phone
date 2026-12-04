@@ -1,4 +1,5 @@
-"""Blur-proxy experiment runner (wimp/adding_noise/run_trials.py, E-9).
+"""Experiment runner (wimp/adding_noise/run_trials.py): smoke levels by
+default (D-029), the E-9 blur proxies with --experiment blur.
 
 No simulations are launched: subprocess.run is replaced by a fake that
 writes canned fetch-demo output to the log file.
@@ -56,6 +57,9 @@ def test_default_condition_count_matches_readme():
     conds = rt.build_conditions(list(rt.BLUR_MODES), [0.5, 1.0, 1.5], 5)
     assert len(conds) == 10  # clear + 3 modes x 3 sigmas
     assert len(set(conds)) == 10
+    smoke = rt.build_smoke_conditions(rt.DEFAULT_SMOKE_LEVELS)
+    assert [c.smoke for c in smoke] == [0.0, 0.3, 0.6, 0.9]   # D-029 default
+    assert all(c.smoke == 0.0 for c in conds)                 # blur runs are smoke-free
 
 
 @pytest.mark.parametrize("modes, sigmas, k", [
@@ -131,7 +135,7 @@ def test_run_one_builds_command_and_records_success(tmp_path, monkeypatch):
     assert cmd[:3] == [sys.executable, "-m", "wimp.audio_visual_fetch"]
     joined = " ".join(cmd)
     for frag in ("--steps 30", "--seed 11", "--blur-mode depth", "--blur-sigma 1.0",
-                 "--blur-kernel-size 5"):
+                 "--blur-kernel-size 5", "--smoke 0"):
         assert frag in joined
     i = cmd.index("--phone")
     assert [float(v) for v in cmd[i + 1:i + 4]] == [2.7, 0.2, 135.0]
@@ -143,6 +147,17 @@ def test_run_one_builds_command_and_records_success(tmp_path, monkeypatch):
     assert row["method"] == "audio_visual" and row["blur_mode"] == "depth"
     assert (row["phone_x"], row["phone_y"], row["phone_yaw_deg"]) == (2.7, 0.2, 135.0)
     assert row["log_file"] == str(log) and "SUCCESS" in log.read_text()
+    assert row["smoke"] == 0.0
+
+
+def test_run_one_passes_the_smoke_level(tmp_path, monkeypatch):
+    fake = FakeRun(_metrics_line())
+    row, _ = _run(tmp_path, monkeypatch, fake,
+                  condition=rt.BlurCondition("none", 0.0, 5, smoke=0.6))
+    cmd = fake.calls[0]["command"]
+    assert cmd[cmd.index("--smoke") + 1] == "0.6"
+    assert cmd[cmd.index("--blur-mode") + 1] == "none"
+    assert row["smoke"] == 0.6 and row["blur_mode"] == "none"
 
 
 def test_run_one_failure_reasons(tmp_path, monkeypatch):
@@ -246,8 +261,17 @@ def test_write_summary_aggregates_per_method_and_condition(tmp_path):
 
 def test_main_dry_run_lists_conditions_without_writing(tmp_path, monkeypatch, capsys):
     out_dir = tmp_path / "exp"
+    # Default (D-029): the four smoke levels.
     monkeypatch.setattr(sys, "argv", ["run_trials", "--dry-run", "--trials", "2",
                                       "--output-dir", str(out_dir)])
+    rt.main()
+    text = capsys.readouterr().out
+    assert "2 paired trials x 2 methods x 4 conditions = 16 runs" in text
+    for level in ("0", "0.3", "0.6", "0.9"):
+        assert f"smoke={level} blur  none" in text
+    # E-9 side experiment: clear + 3 modes x 3 sigmas, as before.
+    monkeypatch.setattr(sys, "argv", ["run_trials", "--dry-run", "--trials", "2",
+                                      "--experiment", "blur", "--output-dir", str(out_dir)])
     rt.main()
     text = capsys.readouterr().out
     assert "2 paired trials x 2 methods x 10 conditions = 40 runs" in text
@@ -270,7 +294,7 @@ def test_main_runs_paired_trials_and_writes_csvs(tmp_path, monkeypatch):
     monkeypatch.setattr(rt, "_run_one", fake_run_one)
     out_dir = tmp_path / "exp"
     monkeypatch.setattr(sys, "argv", [
-        "run_trials", "--trials", "2", "--seed", "5", "--modes", "color",
+        "run_trials", "--trials", "2", "--seed", "5", "--experiment", "blur", "--modes", "color",
         "--sigmas", "1.0", "--workers", "1", "--output-dir", str(out_dir)])
     rt.main()
     # 2 conditions (clear + color) x 2 trials x 2 methods.
@@ -295,7 +319,11 @@ def test_main_runs_paired_trials_and_writes_csvs(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("flag", [["--trials", "0"], ["--timeout-s", "0"], ["--workers", "0"],
-                                  ["--kernel-size", "4"]])
+                                  ["--experiment", "blur", "--kernel-size", "4"],
+                                  ["--kernel-size", "5"],          # blur option without --experiment blur
+                                  ["--smoke-levels", "1.5"],
+                                  ["--smoke-levels", "0.3", "0.3"],
+                                  ["--experiment", "blur", "--smoke-levels", "0.3"]])
 def test_main_rejects_invalid_arguments(monkeypatch, tmp_path, flag):
     monkeypatch.setattr(sys, "argv", ["run_trials", "--dry-run", "--output-dir",
                                       str(tmp_path / "x"), *flag])

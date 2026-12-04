@@ -8,6 +8,11 @@
     python -m wimp.audio_visual_fetch --wait
     python -m wimp.audio_visual_fetch --phone 2.7 0.2 135 --wait
     python -m wimp.audio_visual_fetch --car --radius 0.6 --wait   # car-like base
+    python -m wimp.audio_visual_fetch --smoke 0.9 --show-camera --wait   # heavy smoke (D-029)
+
+Every look that does not reach the red-pixel threshold updates the belief
+with the count-aware likelihood of its red-pixel count (D-030); audio is not
+affected by smoke.
 """
 
 import argparse
@@ -28,6 +33,7 @@ from pydrake.all import (
 
 from wimp import scene, sim
 from wimp.adding_noise.blur import RgbdBlurConfig
+from wimp.adding_noise.smoke import SmokeConfig
 from wimp.grasping.antipodal import PAD_CENTER_Y, pca_top_down_grasps
 from wimp.fetch_timeline import build_fetch_timeline, end_pose
 from wimp.grasping.base_placement import choose_base
@@ -37,6 +43,8 @@ from wimp.perception.audio_sensor import AudioEnvironment, MIC_OFFSETS, SPEED_OF
 from wimp.perception.zed_detector import (
     RED_PIXEL_THRESHOLD_RANGE,
     VirtualZedRedPixelDetector,
+    draw_search_views,
+    save_search_view_png,
 )
 from wimp.perception.inspection import (
     find_approach_plan,
@@ -57,11 +65,11 @@ from wimp.NBV_Selection import (
     ViewBans,
     apply_audio_likelihood,
     blur_condition_key,
+    count_model,
     detection_model,
     load_or_build_nbv,
-    observed_visibility,
     select_next_viewpoint,
-    update_after_observed_miss,
+    update_after_look,
 )
 from wimp.search_voxel_map import SearchVoxelMap
 
@@ -212,6 +220,13 @@ def main():
     )
     ap.add_argument("--blur-sigma", type=float, default=0.0)
     ap.add_argument("--blur-kernel-size", type=int, default=5)
+    ap.add_argument("--smoke", type=float, default=0.0, metavar="LEVEL",
+                    help="smoke level in [0, 1] (D-029 haze on the search and wrist "
+                         "cameras; the proposal's levels are 0, 0.3, 0.6, 0.9)")
+    ap.add_argument("--show-camera", action="store_true",
+                    help="draw every search-camera look in Meshcat as a coloured point "
+                         "cloud (camera/look_NN; dropouts are missing points) and save "
+                         "the camera images as PNGs next to --html")
     ap.add_argument("--html", default=os.path.join(scene.REPO_ROOT, "outputs", "audio_visual_fetch.html"))
     ap.add_argument("--wait", action="store_true")
     args = ap.parse_args()
@@ -219,6 +234,10 @@ def main():
     blur_config = RgbdBlurConfig(
         mode=args.blur_mode, sigma=args.blur_sigma, kernel_size=args.blur_kernel_size
     )
+    try:
+        smoke = SmokeConfig(args.smoke)
+    except ValueError as error:
+        ap.error(str(error))
     rng = np.random.default_rng(args.seed)
     t_all = time.time()
 
@@ -231,13 +250,22 @@ def main():
     # Load cached NBV surface cells, viewpoints, and the map-independent part
     # of the detection matrix (or build once). Occlusion comes from the voxel
     # map built during the search (D-023).
-    # D-024: the detection-range model calibrated for this trial's blur
-    # condition (the robot is assumed to know its trial's smoke level).
-    detection = detection_model(blur_config)
+    # D-024: the detection-range model calibrated for this trial's sensor
+    # condition (smoke level, D-029; blur, E-9); the robot is assumed to know
+    # its trial's smoke level. D-030: the red-pixel count model of the same
+    # condition, for the count-aware belief update.
+    detection = detection_model(blur_config, smoke=smoke)
+    counts = count_model(blur_config, smoke=smoke)
     print(
-        f"Detection model (D-024, blur {blur_condition_key(blur_config)}): "
+        f"Detection model (D-024, blur {blur_condition_key(blur_config)}, "
+        f"smoke {smoke.level:g}): "
         f"full {detection.full_range:.2f} m, zero {detection.zero_range:.2f} m, "
         f"max {detection.max_detect:.2f}",
+        flush=True,
+    )
+    print(
+        f"Count model (D-030): median {counts.k:.0f} px x d^-{counts.alpha:.2f}, "
+        f"log-spread {counts.sigma:.2f}",
         flush=True,
     )
     nbv_cache = os.path.join(scene.REPO_ROOT, "outputs", "nbv_cache.npz")
@@ -278,7 +306,7 @@ def main():
     true_phone_pose = phone_pose if phone_pose is not None else PlanningScene().phone_pose()
     audio_env = AudioEnvironment(true_phone_pose.translation(), rng)
     detector = VirtualZedRedPixelDetector(
-        phone_pose=phone_pose, seed=args.seed, blur=blur_config
+        phone_pose=phone_pose, seed=args.seed, blur=blur_config, smoke=smoke
     )
     print(
         f"Virtual ZED red-pixel threshold: {detector.minimum_red_pixels} "
@@ -298,6 +326,14 @@ def main():
     # Free / occupied / unknown map from the search camera's depth (D-023).
     search_map = SearchVoxelMap()
     t_map = t_select = 0.0
+    shown_views = []   # --show-camera
+    camera_dir = os.path.join(scene.REPO_ROOT, "outputs",
+                              f"audio_visual_fetch_camera_smoke{smoke.level:g}")
+    if args.show_camera and os.path.isdir(camera_dir):
+        for old in os.listdir(camera_dir):   # images of an earlier run
+            if old.startswith("look_") and old.endswith(".png"):
+                os.remove(os.path.join(camera_dir, old))
+    partial_sightings = 0
 
     # --- Phase 1: Audio-Visual NBV Search -----------------------------------
     grid_ids = assign_room_grids(cells, nx=2, ny=2)
@@ -375,6 +411,10 @@ def main():
         # 5. Render the search camera at the actual pose q_base: red-pixel
         # detection, and its depth updates the voxel map (D-023).
         view = detector.look(q_base, q_arm_stow)
+        if args.show_camera:
+            shown_views.append(view)
+            save_search_view_png(
+                view, os.path.join(camera_dir, f"look_{len(shown_views):02d}.png"))
         t0 = time.time()
         search_map.integrate_view(view)
         t_map += time.time() - t0
@@ -393,17 +433,25 @@ def main():
             )
             break
 
-        # Bayesian miss update with observed visibility at the actual pose:
-        # only cells the depth image reached count as looked at (D-023).
-        b = update_after_observed_miss(
-            b, observed_visibility(q_base, cells, view, detection=detection))
+        # Count-aware Bayes update (D-030) at the actual pose: the likelihood
+        # of this red-pixel count if the phone were at each cell. Only cells
+        # the depth image reached count as looked at (D-023); a partial
+        # sighting (0 < n < threshold) raises the cells that explain it.
+        b, info = update_after_look(b, red_pixels, q_base, cells, view, counts)
+        partial_sightings += red_pixels > 0
+        print(
+            f"Step {step:2d} (update): count-aware (D-030), n={red_pixels}"
+            f"{' PARTIAL SIGHTING' if red_pixels > 0 else ''} | belief on observed cells "
+            f"{info['mass_observed_before']:.3f} -> {info['mass_observed_after']:.3f}",
+            flush=True,
+        )
         # D-020: ban the views actually looked from (position and heading),
         # and the target after repeated failed tries to reach it.
         bans.looked(q_base, target=v, tried_to_reach=tried_to_reach)
 
     print(
         f"Search map: {search_map.n_views} views integrated in {t_map:.1f} s; "
-        f"viewpoint selection {t_select:.1f} s",
+        f"viewpoint selection {t_select:.1f} s; {partial_sightings} partial sightings",
         flush=True,
     )
     print_base_motion("search", base_trajs)
@@ -503,7 +551,9 @@ def main():
         flush=True,
     )
 
-    wrist_camera = WristRgbdCamera(phone_pose=phone_pose, blur=blur_config)
+    wrist_camera = WristRgbdCamera(
+        phone_pose=phone_pose, blur=blur_config, smoke=smoke, seed=args.seed
+    )
     points_W, _ = wrist_camera.red_points_world(
         inspection.q_base, inspection.q_arm
     )
@@ -630,6 +680,10 @@ def main():
             meshcat, cells, b_snap, f"belief/steps/step_{step_idx:02d}",
             visible=(idx == len(belief_history) - 1),
         )
+    if args.show_camera:
+        draw_search_views(meshcat, shown_views)
+        print(f"Search-camera looks: Meshcat camera/look_01..{len(shown_views):02d}; "
+              f"images in {camera_dir}", flush=True)
 
     simulator = Simulator(diagram)
     simulator.Initialize()

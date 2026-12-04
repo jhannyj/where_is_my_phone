@@ -1,7 +1,11 @@
-"""Run paired 50-trial visual and audio-visual blur comparisons.
+"""Run paired 50-trial visual and audio-visual comparisons per smoke level.
 
+Default: the proposal's smoke levels 0 / 0.3 / 0.6 / 0.9 (D-029 haze) x both
+methods. The E-9 blur proxies are a side experiment (--experiment blur).
 Run inside the Drake environment:
     python -m wimp.adding_noise.run_trials
+    python -m wimp.adding_noise.run_trials --smoke-levels 0 0.9 --trials 10
+    python -m wimp.adding_noise.run_trials --experiment blur --modes color --sigmas 1.0
 """
 
 import argparse
@@ -20,11 +24,17 @@ import numpy as np
 
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
+from wimp.adding_noise.smoke import SMOKE_LEVELS
+
 BLUR_MODES = ("color", "depth", "both")
-# Default blur levels (E-9). The planner's detection range is calibrated for
-# exactly these conditions (D-024, wimp/calibrate_detection.py).
+# Default smoke levels (D-029; the proposal's 0 / 0.3 / 0.6 / 0.9).
+DEFAULT_SMOKE_LEVELS = SMOKE_LEVELS
+# Default blur levels (E-9, side experiment). The planner's detection range
+# is calibrated for exactly these conditions and the smoke levels above
+# (D-024, D-029, wimp/calibrate_detection.py).
 DEFAULT_SIGMAS = (0.5, 1.0, 1.5)
 DEFAULT_KERNEL_SIZE = 5
+EXPERIMENTS = ("smoke", "blur")
 METHOD_MODULES = {
     "visual": "wimp.visual_fetch",
     "audio_visual": "wimp.audio_visual_fetch",
@@ -34,9 +44,24 @@ METRICS_PATTERN = re.compile(r"^TRIAL_METRICS (.+)$", re.MULTILINE)
 
 @dataclass(frozen=True)
 class BlurCondition:
+    """One sensor condition of a trial: blur (E-9) and smoke level (D-029)."""
+
     mode: str
     sigma: float
     kernel_size: int
+    smoke: float = 0.0
+
+
+def build_smoke_conditions(
+    levels, kernel_size: int = DEFAULT_KERNEL_SIZE
+) -> list[BlurCondition]:
+    """One condition per smoke level, no blur (D-029). Level 0 = clear air."""
+    levels = [float(level) for level in levels]
+    if not levels or any(not np.isfinite(l) or not 0.0 <= l <= 1.0 for l in levels):
+        raise ValueError("smoke levels must be a non-empty list of values in [0, 1]")
+    if len(set(levels)) != len(levels):
+        raise ValueError("smoke levels must be distinct")
+    return [BlurCondition("none", 0.0, kernel_size, smoke=level) for level in levels]
 
 
 def build_conditions(
@@ -109,6 +134,8 @@ def _run_one(
         str(condition.sigma),
         "--blur-kernel-size",
         str(condition.kernel_size),
+        "--smoke",
+        f"{condition.smoke:g}",
         "--html",
         "",
     ]
@@ -156,6 +183,7 @@ def _run_one(
 
     return {
         "method": method,
+        "smoke": condition.smoke,
         "blur_mode": condition.mode,
         "sigma": condition.sigma,
         "kernel_size": condition.kernel_size,
@@ -179,11 +207,13 @@ def _run_one(
 def _write_summary(rows: list[dict], path: Path) -> None:
     groups: dict[tuple, list[dict]] = {}
     for row in rows:
-        key = (row["method"], row["blur_mode"], row["sigma"], row["kernel_size"])
+        key = (row["method"], float(row.get("smoke", 0.0)), row["blur_mode"],
+               row["sigma"], row["kernel_size"])
         groups.setdefault(key, []).append(row)
 
     fieldnames = [
         "method",
+        "smoke",
         "blur_mode",
         "sigma",
         "kernel_size",
@@ -197,7 +227,7 @@ def _write_summary(rows: list[dict], path: Path) -> None:
     with path.open("w", newline="", encoding="utf-8") as file:
         writer = csv.DictWriter(file, fieldnames=fieldnames)
         writer.writeheader()
-        for (method, mode, sigma, kernel_size), group in sorted(groups.items()):
+        for (method, smoke, mode, sigma, kernel_size), group in sorted(groups.items()):
             successful_times = [
                 row["time_to_grasp_s"]
                 for row in group
@@ -206,6 +236,7 @@ def _write_summary(rows: list[dict], path: Path) -> None:
             writer.writerow(
                 {
                     "method": method,
+                    "smoke": smoke,
                     "blur_mode": mode,
                     "sigma": sigma,
                     "kernel_size": kernel_size,
@@ -229,9 +260,21 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=0, help="first paired trial seed")
     parser.add_argument("--steps", type=int, default=30, help="search-step limit per run")
     parser.add_argument("--timeout-s", type=float, default=900.0)
-    parser.add_argument("--kernel-size", type=int, default=DEFAULT_KERNEL_SIZE)
-    parser.add_argument("--sigmas", type=float, nargs="+", default=list(DEFAULT_SIGMAS))
-    parser.add_argument("--modes", nargs="+", choices=BLUR_MODES, default=list(BLUR_MODES))
+    parser.add_argument(
+        "--experiment", choices=EXPERIMENTS, default="smoke",
+        help="smoke: the D-029 smoke levels (default); blur: the E-9 blur proxies",
+    )
+    parser.add_argument(
+        "--smoke-levels", type=float, nargs="+", default=None,
+        help=f"smoke levels (default {' '.join(f'{l:g}' for l in DEFAULT_SMOKE_LEVELS)})",
+    )
+    # Blur options (only with --experiment blur).
+    parser.add_argument("--kernel-size", type=int, default=None,
+                        help=f"blur kernel (default {DEFAULT_KERNEL_SIZE})")
+    parser.add_argument("--sigmas", type=float, nargs="+", default=None,
+                        help=f"blur sigmas (default {' '.join(map(str, DEFAULT_SIGMAS))})")
+    parser.add_argument("--modes", nargs="+", choices=BLUR_MODES, default=None,
+                        help="blur modes (default: all)")
     parser.add_argument(
         "--methods",
         nargs="+",
@@ -259,13 +302,26 @@ def main() -> None:
         parser.error("--timeout-s must be positive")
     if args.workers <= 0:
         parser.error("--workers must be positive")
+    blur_flags = [flag for flag, value in (
+        ("--modes", args.modes), ("--sigmas", args.sigmas),
+        ("--kernel-size", args.kernel_size),
+        ("--no-clear-baseline", args.no_clear_baseline or None)) if value is not None]
     try:
-        conditions = build_conditions(
-            args.modes,
-            args.sigmas,
-            args.kernel_size,
-            include_clear=not args.no_clear_baseline,
-        )
+        if args.experiment == "smoke":
+            if blur_flags:
+                parser.error(f"{', '.join(blur_flags)} need --experiment blur")
+            conditions = build_smoke_conditions(
+                DEFAULT_SMOKE_LEVELS if args.smoke_levels is None else args.smoke_levels
+            )
+        else:
+            if args.smoke_levels is not None:
+                parser.error("--smoke-levels needs --experiment smoke")
+            conditions = build_conditions(
+                list(BLUR_MODES) if args.modes is None else args.modes,
+                list(DEFAULT_SIGMAS) if args.sigmas is None else args.sigmas,
+                DEFAULT_KERNEL_SIZE if args.kernel_size is None else args.kernel_size,
+                include_clear=not args.no_clear_baseline,
+            )
     except ValueError as error:
         parser.error(str(error))
 
@@ -279,8 +335,8 @@ def main() -> None:
     if args.dry_run:
         for condition in conditions:
             print(
-                f"  {condition.mode:>5} sigma={condition.sigma:g}, "
-                f"k={condition.kernel_size}"
+                f"  smoke={condition.smoke:g} blur {condition.mode:>5} "
+                f"sigma={condition.sigma:g}, k={condition.kernel_size}"
             )
         return
 
@@ -295,6 +351,7 @@ def main() -> None:
     rows = []
     fieldnames = [
         "method",
+        "smoke",
         "blur_mode",
         "sigma",
         "kernel_size",
@@ -323,8 +380,8 @@ def main() -> None:
             for method in args.methods:
                 run_number += 1
                 log_path = logs_dir / (
-                    f"{run_number:04d}_{method}_{condition.mode}_"
-                    f"s{condition.sigma:g}_t{trial:03d}.log"
+                    f"{run_number:04d}_{method}_smoke{condition.smoke:g}_"
+                    f"{condition.mode}_s{condition.sigma:g}_t{trial:03d}.log"
                 )
                 jobs.append((method, condition, trial, seed, phone, log_path))
 
@@ -334,6 +391,7 @@ def main() -> None:
         file.flush()
         print(
             f"[{completed_idx}/{total_runs}] {row['method']} "
+            f"smoke={row.get('smoke', 0.0):g} "
             f"{row['blur_mode']} sigma={row['sigma']:g} "
             f"trial={row['trial']}/{args.trials}: "
             f"{'SUCCESS' if row['success'] else 'FAILURE'} "
