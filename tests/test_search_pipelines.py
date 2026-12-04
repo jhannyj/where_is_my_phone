@@ -147,16 +147,90 @@ def small_nbv():
 loaded = []  # detection models the pipeline asked load_or_build_nbv for
 
 
+class FakeCloseUp:
+    """D-033 close-up stand-in (no planning, no wrist render). Outcomes in
+    ``script`` (one per close-up, then "no_plan"): "no_plan" = no reachable
+    close-up (no look); "recenter" = phone at the image border (becomes
+    "found" when re-centring is not allowed); "found" / "not_found" = a
+    close-up from a pose 0.65 m
+    from the target, whose wrist image (0.5 m above the target, looking
+    down, a floor 0.5 m away everywhere) reaches the cells under it."""
+
+    script = ()
+    instances = []
+
+    def __init__(self, *args, **kwargs):
+        self.calls = []
+        self.min_red_points = 20
+        self.hold = 0.5
+        FakeCloseUp.instances.append(self)
+
+    @property
+    def wrist_camera(self):  # pragma: no cover - Phase 2 is not reached with fakes
+        raise AssertionError("fake close-up has no wrist camera")
+
+    def __call__(self, q_base, target, recenter=True):
+        from wimp.search_approach import CloseUpResult
+
+        i = len(self.calls)
+        outcome = FakeCloseUp.script[i] if i < len(FakeCloseUp.script) else "no_plan"
+        if outcome == "recenter" and not recenter:
+            outcome = "found"
+        self.calls.append((np.asarray(q_base, float).copy(), np.asarray(target, float).copy(),
+                           outcome, recenter))
+        target = np.asarray(target, float)
+        if outcome == "no_plan":
+            return CloseUpResult("no_plan", target)
+        q_insp = np.array([target[0] - 0.65, target[1], 0.0])
+        drive = FakePlan(q_base, q_insp)
+        arm_path = [np.zeros(7), np.full(7, 0.5)]
+
+        class Insp:
+            pass
+
+        insp = Insp()
+        insp.q_base, insp.q_arm, insp.target = q_insp, arm_path[-1], target
+        insp.base_plan, insp.arm_path = drive, arm_path
+        R = np.array([[1.0, 0, 0], [0, -1.0, 0], [0, 0, -1.0]])   # optical z down
+        X_WC = RigidTransform(RotationMatrix(R), target + [0, 0, 0.5])
+        found = outcome == "found"
+        n = 400 if outcome in ("found", "recenter") else 0
+        # "recenter": the phone seen 0.3 m off the target, at the image edge.
+        cloud_at = target + [0.3, 0.0, 0.0] if outcome == "recenter" else target
+        view = SearchView(found=found, red_pixels=n, depth=np.full((24, 32), 0.5), X_WC=X_WC,
+                          info=CameraInfo(width=32, height=24, fov_y=np.pi / 3),
+                          robot_geometry_poses=[])
+        from wimp.planning.arm_planner import time_arm_path
+
+        return CloseUpResult(
+            outcome, target, inspection=insp, drive=drive.trajectory,
+            arm_to_inspection=time_arm_path(arm_path),
+            arm_return=None if found else time_arm_path(arm_path[::-1]), view=view,
+            red_pixels=n, red_points=np.tile(cloud_at, (n, 1)),
+            recenter_target=cloud_at if outcome == "recenter" else None)
+
+
+def fake_make_search_approach(ps, planner, cells, make_wrist_camera, seed=0):
+    from wimp.search_approach import ApproachTrigger, SearchApproach
+
+    return SearchApproach(ApproachTrigger(cells), FakeCloseUp())
+
+
 def _patch_pipeline(module, monkeypatch, small_nbv, extra_args=(), script=(),
-                    fail_calls=(), steps=STEPS):
+                    fail_calls=(), steps=STEPS, closeups=()):
     FakeDetector.instances.clear()
     FakeDetector.script = tuple(script)
     SpyMap.instances.clear()
     FakeMover.calls.clear()
     FakeMover.fail_calls = frozenset(fail_calls)
+    FakeCloseUp.instances.clear()
+    FakeCloseUp.script = tuple(closeups)
     monkeypatch.setattr(module, "PlanningScene", FakePlanningScene)
     monkeypatch.setattr(module, "CarBasePlanner", lambda *a, **k: object())
     monkeypatch.setattr(module, "BasePlanner", lambda *a, **k: object())
+    # D-033 close-ups: the real trigger, a fake close-up (default: never
+    # plannable, so the search is the one these tests were written for).
+    monkeypatch.setattr(module, "make_search_approach", fake_make_search_approach)
     loaded.clear()
 
     def fake_load(path, detection=None, layout=None):
@@ -641,3 +715,277 @@ def test_look_times_lie_on_the_executed_base_timeline(monkeypatch, capsys, small
     for t, q in zip(res.look_times, detector.poses):
         np.testing.assert_allclose(base.value(t).ravel(), q, atol=1e-9)
     capsys.readouterr()
+
+
+# ------------------------------------------- D-033 approach on partial sighting
+SPOT_XY = (2.5, -0.5)     # where the forced-confident belief points
+
+
+def _nearest_cell(cells, xy):
+    return int(np.argmin(np.linalg.norm(np.asarray(cells)[:, :2] - np.asarray(xy), axis=1)))
+
+
+def _concentrate(monkeypatch, weight=0.8):
+    """After every D-030 update put ``weight`` of the belief on the cell
+    nearest SPOT_XY: a confident belief, as repeated partial sightings of a
+    floor phone make it (V5 pilot), without depending on the fake camera."""
+    real = nbv.update_after_look
+
+    def update(b, n, pose, cells, view, model):
+        post, info = real(b, n, pose, cells, view, model)
+        post = (1 - weight) * post
+        post[_nearest_cell(cells, SPOT_XY)] += weight
+        return post, info
+
+    monkeypatch.setattr(search_loop, "update_after_look", update)
+
+
+class LookRecorder:
+    def __init__(self):
+        self.looks = []
+
+    def on_look(self, **kw):
+        self.looks.append(kw)
+
+
+def _run_with_approach(monkeypatch, small_nbv, closeups, script=(), steps=6):
+    from wimp.search_approach import ApproachTrigger, SearchApproach
+
+    cells, viewpoints, P = small_nbv
+    monkeypatch.setattr(search_loop, "step_toward", fake_step_toward)
+    FakeMover.calls.clear()
+    FakeMover.fail_calls = frozenset()
+    FakeDetector.script = tuple(script)
+    FakeCloseUp.script = tuple(closeups)
+    FakeCloseUp.instances.clear()
+    approach = SearchApproach(ApproachTrigger(cells), FakeCloseUp())
+    detector = FakeDetector()
+    obs = LookRecorder()
+    res = search_loop.run_search(
+        ps=FakePlanningScene(), planner=None, cells=cells, viewpoints=viewpoints, P=P,
+        detector=detector, counts=nbv.count_model(), bans=nbv.ViewBans(viewpoints),
+        search_map=SearchVoxelMap(), q_base=np.array([-3.5, 0.0, 0.3]),
+        belief=np.full(len(cells), 1.0 / len(cells)), steps=steps,
+        rng=np.random.default_rng(0), max_plan_retries=2, observer=obs, approach=approach)
+    return res, approach.closeup, detector, obs
+
+
+def test_failed_closeup_lowers_the_belief_there_and_the_search_resumes(
+        monkeypatch, capsys, small_nbv):
+    """D-033: the trigger fires after look 1; step 2 is the close-up (one
+    look of the budget); it does not find the phone, so the cells the wrist
+    image reached keep 5 % of their weight, the arm goes back to stow (an
+    arm excursion on the timeline, base held) and the search goes on."""
+    from wimp import sim
+    from wimp.search_approach import CLOSEUP_MISS_FACTOR
+
+    _concentrate(monkeypatch)
+    res, closeup, detector, obs = _run_with_approach(monkeypatch, small_nbv, ("not_found",))
+    out = capsys.readouterr().out
+    assert res.triggers == 1 and res.approaches == 1 and res.approach_successes == 0
+    assert not res.found and res.detected_via == "" and res.stop_reason == "step limit"
+    # Six steps = one close-up + five search-camera looks.
+    assert res.looks == 6 and len(detector.looks) == 5
+    assert [o.get("kind", "search") for o in obs.looks] == ["search", "closeup"] + ["search"] * 4
+    assert obs.looks[0]["trigger"].fired and "(trigger)" in out and "(approach)" in out
+    # Strong miss at the spot.
+    c = _nearest_cell(small_nbv[0], SPOT_XY)
+    cu = obs.looks[1]
+    assert cu["observed"][c] and cu["belief_before"][c] > 0.8
+    ratio = cu["belief_after"] / cu["belief_before"]
+    np.testing.assert_allclose(ratio[cu["observed"]] / ratio[~cu["observed"]][0],
+                               CLOSEUP_MISS_FACTOR)
+    assert cu["belief_after"][c] < 0.2
+    # The arm excursion lies on the executed timeline while the base holds.
+    (t0, arm), = res.arm_events
+    base = sim.concat_base(res.base_trajs)
+    assert res.search_time_s == pytest.approx(base.end_time() - base.start_time())
+    assert t0 + arm.end_time() - arm.start_time() <= res.search_time_s + 1e-9
+    q_cu = closeup.calls[0][1]
+    np.testing.assert_allclose(base.value(t0 + 0.5).ravel()[:2], q_cu[:2] - [0.65, 0], atol=1e-9)
+    assert res.approach_time_s == res.failed_approach_time_s > 0
+    assert res.look_times == sorted(res.look_times)
+
+
+def test_no_immediate_retrigger_without_new_evidence(monkeypatch, capsys, small_nbv):
+    """The forced belief stays confident about the same spot after every
+    look, but without a new partial sighting the spot cannot trigger again:
+    one close-up, not a loop. A close-up that cannot be planned uses no
+    step (a normal search look follows in the same step) and is not retried
+    either."""
+    _concentrate(monkeypatch)
+    res, closeup, detector, obs = _run_with_approach(monkeypatch, small_nbv, ("not_found",))
+    assert len(closeup.calls) == 1 and res.triggers == 1
+    later = [o["trigger"] for o in obs.looks[2:]]
+    assert all(t is not None and not t.fired and t.suppressed for t in later)
+    assert all(t.peak_mass_all >= 0.8 for t in later)
+
+    res, closeup, detector, obs = _run_with_approach(monkeypatch, small_nbv, ("no_plan",),
+                                                     steps=4)
+    assert len(closeup.calls) == 1 and res.approach_plan_failures == 1
+    assert res.approaches == 0 and res.looks == len(detector.looks) == 4
+    assert [e["outcome"] for e in res.approach_events] == ["no_plan"]
+
+    # A new partial sighting (look 3: 30 red pixels) is new evidence.
+    res, closeup, detector, obs = _run_with_approach(
+        monkeypatch, small_nbv, ("not_found", "not_found"), script=(0, 0, 30), steps=6)
+    assert len(closeup.calls) == 2 and res.approaches == 2 and res.partial_sightings == 1
+    capsys.readouterr()
+
+
+def test_successful_closeup_ends_the_search_as_a_detection(monkeypatch, capsys, small_nbv):
+    from wimp import sim
+
+    _concentrate(monkeypatch)
+    res, closeup, detector, obs = _run_with_approach(monkeypatch, small_nbv, ("found",))
+    capsys.readouterr()
+    assert res.found and res.detected_via == "approach" and res.stop_reason == "detected"
+    assert res.approaches == res.approach_successes == 1
+    assert res.closeup.found and len(res.closeup.red_points) == 400
+    assert res.detection_look == res.looks == 2 and len(detector.looks) == 1
+    assert obs.looks[-1]["kind"] == "closeup" and obs.looks[-1]["view"].found
+    # The search ends where the close-up's drive starts; the drive and the
+    # arm move up to the camera posture are the approach (detection time).
+    search = sim.concat_base(res.base_trajs[:-1])
+    assert res.search_time_s == pytest.approx(search.end_time() - search.start_time())
+    assert res.base_trajs[-1] is res.closeup.drive
+    drive, arm = res.closeup.drive, res.closeup.arm_to_inspection
+    assert res.detection_time_s == pytest.approx(
+        res.search_time_s + drive.end_time() - drive.start_time()
+        + arm.end_time() - arm.start_time())
+    assert res.arm_events == []
+
+
+def _patch_grasp_entry(module, monkeypatch, seen):
+    """Stop the fetch right at the start of the grasp pipeline: record the
+    points Phase 2 estimates the phone pose from, then no grasps."""
+    def estimate(points, thickness):
+        seen.append(np.asarray(points))
+        return RigidTransform(np.median(points, axis=0))
+
+    class NoGrasps:
+        def __init__(self, *a, **k):
+            pass
+
+        def filter(self, grasps):
+            return []
+
+    monkeypatch.setattr(module, "estimate_phone_pose_from_top_surface", estimate)
+    monkeypatch.setattr(module, "pca_top_down_grasps", lambda points: [])
+    monkeypatch.setattr(module, "GripperChecker", NoGrasps)
+
+
+@pytest.mark.parametrize("module_name", ["wimp.visual_fetch", "wimp.audio_visual_fetch"])
+def test_successful_closeup_hands_off_to_the_grasp_pipeline(
+        module_name, monkeypatch, capsys, small_nbv, tmp_path):
+    """Both methods: a close-up that finds the phone continues exactly as
+    after a normal detection, from the close-up's wrist red cloud (no second
+    inspection; method B skips D-018). TRIAL_METRICS and the raw log carry
+    the D-033 fields."""
+    import importlib
+
+    from wimp.trial_log import LOOK_KEYS, METRIC_KEYS
+
+    module = importlib.import_module(module_name)
+    log = tmp_path / "run.json"
+    _patch_pipeline(module, monkeypatch, small_nbv, extra_args=["--trial-log", str(log)],
+                    closeups=("found",), steps=6)
+    _concentrate(monkeypatch)
+    seen = []
+    _patch_grasp_entry(module, monkeypatch, seen)
+    with pytest.raises(SystemExit) as exc:
+        module.main()
+    out = capsys.readouterr().out
+    assert "No collision-free grasps" in str(exc.value)
+    (closeup,) = FakeCloseUp.instances
+    (points,) = seen
+    assert len(points) == 400            # the close-up's wrist red cloud
+    np.testing.assert_allclose(points[0], closeup.calls[0][1])
+    m = _metrics(out)
+    assert set(m) == set(METRIC_KEYS)
+    assert m["phone_detected"] is True and m["detected_via"] == "approach"
+    assert m["failure_stage"] == "grasp_candidates"
+    assert m["n_triggers"] == m["n_approaches"] == m["approach_successes"] == 1
+    assert m["approach_plan_failures"] == 0 and m["approach_enabled"] is True
+    assert m["detection_look"] == m["looks"] == 2 and m["t_approaches_s"] > 0
+    raw = json.loads(log.read_text())
+    assert all(set(r) == set(LOOK_KEYS) for r in raw["looks"])
+    first, last = raw["looks"]
+    assert first["kind"] == "search" and first["trigger_fired"] is True
+    assert first["trigger_mass"] >= 0.5 and first["approach_target"] is not None
+    assert first["approach_target_source"] == "belief_peak"
+    assert last["kind"] == "closeup" and last["closeup_outcome"] == "found"
+    assert last["closeup_red_points"] == 400 and last["detected"] is True
+    assert [e["outcome"] for e in raw["approach_events"]] == ["found"]
+    assert raw["phase2"]["handoff"] == "approach"
+    assert "fresh_audio" not in raw["phase2"]           # no D-018 after a close-up
+    assert "Phase 2" in out and "D-033 close-up found the phone" in out
+
+
+def test_visual_closeups_use_no_audio(monkeypatch, capsys, small_nbv, tmp_path):
+    """Method A with D-033: a failed close-up, the strong miss and the rest
+    of the search, all without audio; the raw log has the close-up record."""
+    from wimp import visual_fetch
+    from wimp.perception import audio_sensor
+    from wimp.trial_log import LOOK_KEYS
+
+    log = tmp_path / "run.json"
+    _patch_pipeline(visual_fetch, monkeypatch, small_nbv, extra_args=["--trial-log", str(log)],
+                    closeups=("not_found",), steps=5)
+    _concentrate(monkeypatch)
+
+    def no_audio(*args, **kwargs):
+        raise AssertionError("visual-only search must not use audio")
+
+    monkeypatch.setattr(audio_sensor.AudioEnvironment, "__init__", no_audio)
+    monkeypatch.setattr(audio_sensor.AudioEnvironment, "listen", no_audio)
+    monkeypatch.setattr(nbv, "apply_audio_likelihood", no_audio)
+    out = _run_search(visual_fetch, capsys)
+    assert "(audio)" not in out and "(approach)" in out
+    m = _metrics(out)
+    assert m["n_approaches"] == 1 and m["approach_successes"] == 0
+    assert m["detected_via"] is None and m["looks"] == 5
+    assert m["t_failed_approaches_s"] == m["t_approaches_s"] > 0
+    raw = json.loads(log.read_text())
+    assert all(set(r) == set(LOOK_KEYS) for r in raw["looks"])
+    kinds = [r["kind"] for r in raw["looks"]]
+    assert kinds == ["search", "closeup", "search", "search", "search"]
+    assert raw["looks"][1]["closeup_outcome"] == "not_found"
+    assert all(r["audio"] is None for r in raw["looks"])
+    assert [e["outcome"] for e in raw["approach_events"]] == ["not_found"]
+
+
+@pytest.mark.parametrize("module_name", ["wimp.visual_fetch", "wimp.audio_visual_fetch"])
+def test_no_approach_flag_turns_d033_off(module_name, monkeypatch, capsys, small_nbv):
+    import importlib
+
+    module = importlib.import_module(module_name)
+    _patch_pipeline(module, monkeypatch, small_nbv, extra_args=["--no-approach"],
+                    closeups=("found",))
+    _concentrate(monkeypatch)
+    out = _run_search(module, capsys)
+    assert FakeCloseUp.instances == [] and "(trigger)" not in out
+    m = _metrics(out)
+    assert m["approach_enabled"] is False and m["n_approaches"] == 0
+
+
+def test_closeup_with_the_phone_at_the_image_border_recentres_once(
+        monkeypatch, capsys, small_nbv):
+    """D-033 point 3: red pixels touching the wrist image border -> no belief
+    update, arm back to stow, and the next step is one close-up centred on
+    the red cloud (which may not re-centre again)."""
+    _concentrate(monkeypatch)
+    res, closeup, detector, obs = _run_with_approach(
+        monkeypatch, small_nbv, ("recenter", "recenter"))
+    capsys.readouterr()
+    (_, t1, o1, r1), (_, t2, o2, r2) = closeup.calls
+    assert (o1, r1) == ("recenter", True) and (o2, r2) == ("found", False)
+    np.testing.assert_allclose(t2, t1 + [0.3, 0, 0])
+    assert res.found and res.detected_via == "approach"
+    assert res.approaches == 2 and res.approach_successes == 1 and res.looks == 3
+    rec = obs.looks[1]
+    assert rec["kind"] == "closeup" and rec["closeup"].status == "recenter"
+    np.testing.assert_array_equal(rec["belief_after"], rec["belief_before"])   # no miss
+    assert len(res.arm_events) == 1
+    assert [e["outcome"] for e in res.approach_events] == ["recenter", "found"]
+    assert res.approach_events[1]["target_source"] == "closeup_red"

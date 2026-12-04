@@ -290,8 +290,8 @@ def test_main_runs_paired_trials_and_writes_csvs(tmp_path, monkeypatch):
     out_dir = tmp_path / "exp"
     monkeypatch.setattr(sys, "argv", [
         "run_trials", "--trials", "2", "--seed", "5", "--experiment", "blur", "--modes", "color",
-        "--sigmas", "1.0", "--layout", "reference", "--workers", "1",
-        "--output-dir", str(out_dir)])
+        "--sigmas", "1.0", "--layout", "reference", "--surface", "coffee_table",
+        "--workers", "1", "--output-dir", str(out_dir)])
     rt.main()
     # 2 conditions (clear + color) x 2 trials x 2 methods.
     assert len(calls) == 8
@@ -321,6 +321,7 @@ def test_main_runs_paired_trials_and_writes_csvs(tmp_path, monkeypatch):
                                   ["--smoke-levels", "0.3", "0.3"],
                                   ["--furniture-count", "2"], ["--aisle-width", "nan"],
                                   ["--layout", "reference", "--furniture-count", "9"],
+                                  ["--layout", "random", "--surface", "coffee_table"],
                                   ["--experiment", "blur", "--smoke-levels", "0.3"]])
 def test_main_rejects_invalid_arguments(monkeypatch, tmp_path, flag):
     monkeypatch.setattr(sys, "argv", ["run_trials", "--dry-run", "--output-dir",
@@ -486,6 +487,51 @@ def test_random_layout_commands_use_seeded_phone_placement(tmp_path):
         assert "--phone" not in cmd and "--random-start" in cmd
 
 
+def test_default_commands_sample_the_phone_in_the_reference_room(tmp_path):
+    """D-034: the default batch is the reference room, with the fetch script
+    sampling the phone per seed over every reachable surface; D-033 is on
+    unless --no-approach."""
+    condition = rt.build_smoke_conditions([0.6])[0]
+    for method in rt.METHOD_MODULES:
+        cmd = rt.build_command(method, condition, 7, None, 60,
+                               rt.RunOptions(surface="any"), tmp_path / "run.json")
+        assert "--layout" not in cmd and "--phone" not in cmd
+        assert "--random-phone" in cmd and cmd[cmd.index("--surface") + 1] == "any"
+        assert "--no-approach" not in cmd
+        cmd = rt.build_command(method, condition, 7, None, 60,
+                               rt.RunOptions(surface="floor", approach=False),
+                               tmp_path / "run.json")
+        assert cmd[cmd.index("--surface") + 1] == "floor" and "--no-approach" in cmd
+        # --surface coffee_table: the old paired coffee-table pose, no sampling.
+        cmd = rt.build_command(method, condition, 7, (0.1, 0.2, 30.0), 60,
+                               rt.RunOptions(), tmp_path / "run.json")
+        assert "--random-phone" not in cmd and "--surface" not in cmd and "--phone" in cmd
+
+
+def test_summary_by_surface_and_approach_columns(tmp_path):
+    rows = []
+    for surface, via, n_app, ok in (("floor", "approach", 2, True),
+                                    ("floor", "search_threshold", 0, True),
+                                    ("furniture", "search_threshold", 1, False)):
+        rows.append({"method": "visual", "smoke": 0.6, "blur_mode": "none", "sigma": 0.0,
+                     "kernel_size": 0, "phone_surface": surface, "detected": True,
+                     "success": ok, "detected_via": via, "n_approaches": n_app,
+                     "approach_successes": int(via == "approach"),
+                     "approach_plan_failures": 0, "t_approaches_s": 10.0 * n_app})
+    rt._write_summary(rows, tmp_path / "summary.csv")
+    rt._write_summary(rows, tmp_path / "by_surface.csv", by_surface=True)
+    with (tmp_path / "summary.csv").open() as f:
+        (overall,) = list(csv.DictReader(f))
+    assert overall["detections_via_approach"] == "1" and overall["approaches"] == "3"
+    assert overall["approach_successes"] == "1" and float(overall["mean_approaches"]) == 1.0
+    with (tmp_path / "by_surface.csv").open() as f:
+        by_surface = {r["phone_surface"]: r for r in csv.DictReader(f)}
+    assert set(by_surface) == {"floor", "furniture"}
+    assert float(by_surface["floor"]["success_rate"]) == 1.0
+    assert float(by_surface["furniture"]["success_rate"]) == 0.0
+    assert by_surface["floor"]["approaches"] == "2"
+
+
 def test_random_pose_fields_survive_csv_projection(tmp_path, monkeypatch):
     condition = rt.build_smoke_conditions([0.3])[0]
     logged_pose = {"phone_x": 0.52, "phone_y": -3.13, "phone_z": 0.0085, "phone_yaw_deg": 42}
@@ -531,10 +577,13 @@ def test_main_writes_batch_folder_with_manifest_raw_logs_and_failures(tmp_path, 
                                       "0.6", "--workers", "1", "--output-dir", str(out_dir)])
     rt.main()
     assert len(seen) == 8
-    # Defaults: 60 looks, paired random starts, arrays on, no filmstrips.
+    # Defaults: 60 looks, paired random starts, arrays on, no filmstrips, the
+    # reference room with the phone sampled over all its reachable surfaces
+    # (D-034), and the D-033 approach on.
     assert {s[2] for s in seen} == {60}
     assert all(s[3].random_start and s[3].arrays and s[3].camera_dir is None for s in seen)
-    assert all(s[3].layout == "random" for s in seen)
+    assert all(s[3].layout == "reference" and s[3].surface == "any"
+               and s[3].layout_config is None and s[3].approach for s in seen)
     # Every run has its own log and raw log in the batch folder.
     assert len({s[3].raw_log for s in seen}) == len({s[4] for s in seen}) == 8
     assert all(s[3].raw_log.parent == out_dir / "raw" for s in seen)
@@ -544,8 +593,7 @@ def test_main_writes_batch_folder_with_manifest_raw_logs_and_failures(tmp_path, 
                 "finished", "seeds", "conditions", "csv_columns"):
         assert key in manifest
     assert manifest["seeds"] == [0, 1] and manifest["runs_completed"] == 8
-    assert {v["id"] for v in manifest["layouts"].values()} == {
-        rt.random_layout(seed).id for seed in manifest["seeds"]}
+    assert all(v == rt.reference_record() for v in manifest["layouts"].values())
     assert manifest["rows_with_metrics"] == manifest["raw_logs_ok"] == 8
     assert "runs_with_one_metrics_line" in manifest
     assert manifest["pairing_ok"] is True
@@ -582,11 +630,12 @@ def test_main_fixed_start_and_filmstrip_flags(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "argv", [
         "run_trials", "--trials", "1", "--smoke-levels", "0", "--methods", "visual",
         "--fixed-start", "--no-arrays", "--filmstrips", "--steps", "7", "--workers", "1",
-        "--furniture-count", "9", "--aisle-width", "1.0",
+        "--layout", "random", "--furniture-count", "9", "--aisle-width", "1.0",
+        "--no-approach",
         "--output-dir", str(out_dir)])
     rt.main()
     (opt,) = seen
-    assert not opt.random_start and not opt.arrays
+    assert not opt.random_start and not opt.arrays and not opt.approach
     assert opt.camera_dir == out_dir / "camera" / opt.run_id
     assert opt.layout_config == rt.LayoutConfig(furniture_count=9, aisle_width=1.0)
     manifest = json.loads((out_dir / "manifest.json").read_text())

@@ -36,6 +36,9 @@ from wimp.trial_log import fail, wrap_deg
 # 0.4585], yaw 20 deg = scene.phone_on_table(2.85, -0.3, 20)); used to log
 # the true pose when no --phone is given (tested against the scene file).
 DEFAULT_PHONE = (2.85, -0.3, 20.0)
+# Top of the reference coffee table (m), the surface --phone puts the phone
+# on unless --phone-top says otherwise (scene.phone_on_table's default).
+COFFEE_TABLE_TOP = 0.45
 # Seed tag of the start-pose random stream (D-032.4).
 START_POSE_STREAM = 41
 START_MAX_TRIES = 10_000
@@ -63,6 +66,12 @@ def add_trial_args(ap) -> None:
     ap.add_argument("--camera-dir", default=None, metavar="DIR",
                     help="save every search-camera image as DIR/look_NN.png "
                          "(--show-camera also draws them in Meshcat)")
+    ap.add_argument("--no-approach", action="store_true",
+                    help="no D-033 close-ups (approach on partial sighting): the search "
+                         "before D-033, for ablations and before/after checks")
+    ap.add_argument("--phone-top", type=float, default=COFFEE_TABLE_TOP, metavar="Z",
+                    help="with --phone: height (m) of the surface the phone lies on "
+                         f"(default {COFFEE_TABLE_TOP:g} = coffee table; 0 = floor)")
     ap.add_argument("--time-limit-s", type=float, default=None, metavar="S",
                     help="wall-clock limit: stop the run with failure_stage 'timeout' "
                          "after S seconds, still printing TRIAL_METRICS and writing "
@@ -122,8 +131,14 @@ def nbv_cache_path(layout):
 
 def resolve_trial_phone(args, ps, q_start, layout, rec):
     if args.phone:
-        rec.set(phone_surface="furniture", phone_support="coffee_table")
-        return scene.phone_on_table(*args.phone)
+        top = float(getattr(args, "phone_top", COFFEE_TABLE_TOP))
+        if abs(top) < 1e-6:
+            rec.set(phone_surface="floor", phone_support="room")
+        elif abs(top - COFFEE_TABLE_TOP) < 1e-6:
+            rec.set(phone_surface="furniture", phone_support="coffee_table")
+        else:
+            rec.set(phone_surface="furniture", phone_support="given")
+        return scene.phone_on_table(*args.phone, table_top=top)
     if layout is not None or args.random_phone:
         try:
             placement = sample_reachable_phone(ps, q_start, args.seed, args.surface, layout)
@@ -132,11 +147,13 @@ def resolve_trial_phone(args, ps, q_start, layout, rec):
         rec.set(phone_surface=placement.surface, phone_support=placement.support)
         rec.config(phone_placement={"surface": placement.surface, "support": placement.support,
                                     "attempts": placement.attempts,
+                                    "rejections": placement.rejections,
+                                    "draws": placement.draws,
                                     "inspection_base": placement.inspection_base,
                                     "grasp_base": placement.grasp_base})
         print(f"Random phone ({placement.surface}, {placement.support}): "
               f"position={np.round(placement.pose.translation(), 3)}, "
-              f"draws={placement.attempts}", flush=True)
+              f"draws={placement.attempts}, rejected {placement.rejections}", flush=True)
         return placement.pose
     rec.set(phone_surface="furniture", phone_support="coffee_table")
     return None

@@ -47,6 +47,13 @@ detecting look (k = L + 1 if the phone was never detected).
   voxel map after looks 1..k-1 (``SearchVoxelMap.room_counts``). Voxels inside
   furniture or above the camera's view can never become known, so 1.0 is not
   reachable.
+* D-033 close-ups (approach on partial sighting) count as looks (they use
+  the look budget): a close-up record has ``kind`` "closeup", its wrist
+  image's red-pixel count, and as observed cells the cells the wrist depth
+  image reached (all within ~0.6 m, so they count as covered). Every search
+  look also logs the D-033 trigger check (``trigger_fired``,
+  ``trigger_mass`` = belief mass within R_APPROACH of the best allowed spot
+  after the look's update, ``trigger_peak_mass`` with suppressed spots).
 * Per look (raw log): the same quantities after that look, as a curve. The
   ``.npz`` stores each look's observed cells with their float32 distances, so
   the curve (and any other threshold) can be recomputed exactly from it.
@@ -116,6 +123,10 @@ METRIC_KEYS = REQUIRED_METRIC_KEYS + (
     # search (SEARCH_STATS summary)
     "looks", "failed_plans", "capped_steps", "partial_sightings",
     "turns_before_look", "turns_blocked", "stop_reason",
+    # D-033 approach on partial sighting (close-ups count as looks)
+    "detected_via", "n_triggers", "n_approaches", "approach_successes",
+    "approach_plan_failures", "t_approaches_s", "t_failed_approaches_s",
+    "wall_approaches_s", "approach_enabled",
     # explored (D-025)
     "coverage_before_detection", "coverage_at_detection", "coverage_belief_weighted",
     "coverage_soft", "voxel_known_fraction", "n_cells",
@@ -137,6 +148,8 @@ SEARCH_STATS_KEYS = (
     "looks", "failed_plans", "capped_steps", "partial_sightings", "steps_limit",
     "detected", "stop_reason", "turns_before_look", "turns_blocked",
     "turn_yaw_rad", "detection_look", "detection_time_s", "search_time_s",
+    "detected_via", "triggers", "approaches", "approach_successes",
+    "approach_plan_failures", "approach_time_s", "failed_approach_time_s",
 )
 BASE_MOTION_PHASES = ("search", "all")
 BASE_MOTION_KEYS = (
@@ -153,6 +166,10 @@ LOOK_KEYS = (
     "phone_distance_m", "phone_cell_observed", "phone_cell_covered",
     "belief_before", "belief_after", "mass_observed_before", "mass_observed_after",
     "audio",
+    # D-033 (search looks: the trigger check after the update; close-ups: outcome)
+    "kind", "trigger_fired", "trigger_mass", "trigger_peak_mass", "trigger_peak_xyz",
+    "trigger_suppressed", "approach_target", "approach_target_source",
+    "closeup_outcome", "closeup_red_pixels", "closeup_red_points",
 )
 BELIEF_STAT_KEYS = ("entropy", "max", "at_phone", "near_phone", "map_error_m")
 # Phases of the executed timeline (D-026 collision phase, time breakdown).
@@ -168,7 +185,7 @@ FAILURE_STAGES = (
     "grasp_candidates",      # no collision-free grasp
     "arm_plan",              # arm path planning failed
     "parking",               # no reachable parking pose (choose_base)
-    "phone_placement",       # no reachable phone pose for the seed's layout (D-027)
+    "phone_placement",       # no reachable phone pose for the seed (D-027, D-034)
     "not_lifted",            # simulated, phone not lifted 10 cm or not in hand
     "collision",             # lifted and in hand, but the robot touched the environment
     "timeout",               # the run's wall-clock limit (--time-limit-s) expired
@@ -302,7 +319,7 @@ class TrialRecorder:
                             trial_log=self.trial_log)
         self.raw = {"schema": RAW_LOG_SCHEMA, "method": self.method, "config": {},
                     "search_stats": None, "base_motion": {}, "timeline": None,
-                    "contacts": None, "phase2": {}}
+                    "contacts": None, "phase2": {}, "approach_events": []}
         self.cells = None
         self.phone_xyz = None
         self.phone_cell = None
@@ -361,8 +378,11 @@ class TrialRecorder:
 
     def on_look(self, *, look, step, t_sim, pose, view_index, view_pose, chance,
                 failed_views, turn_rad, turn_status, view, threshold, rng_m, observed,
-                belief_before, belief_after, update_info, search_map):
-        """One look of the search (wimp/search_loop.run_search). Evaluation only."""
+                belief_before, belief_after, update_info, search_map, kind="search",
+                trigger=None, closeup=None):
+        """One look of the search (wimp/search_loop.run_search): a search
+        look, or a D-033 close-up (``kind`` "closeup", ``closeup`` its
+        CloseUpResult). Evaluation only."""
         self.coverage.set_prior(belief_before)
         cov = self.coverage.add(rng_m, observed)
         counts = self.voxel_known(search_map) if self.voxel_known else {}
@@ -394,7 +414,9 @@ class TrialRecorder:
             "mass_observed_before": _f((update_info or {}).get("mass_observed_before")),
             "mass_observed_after": _f((update_info or {}).get("mass_observed_after")),
             "audio": self.audio.get(int(step)),
+            "kind": kind,
         }
+        rec.update(_approach_fields(kind, trigger, closeup))
         self.looks.append(rec)
         self._final_belief = np.asarray(belief_after, dtype=float)
         if self.save_arrays:
@@ -420,7 +442,16 @@ class TrialRecorder:
                  detection_look=stats["detection_look"],
                  detection_time_s=stats["detection_time_s"],
                  t_search_s=stats["search_time_s"],
-                 wall_search_s=time.time() - (self.t_search_start or self.t0))
+                 wall_search_s=time.time() - (self.t_search_start or self.t0),
+                 detected_via=stats.get("detected_via") or None,
+                 n_triggers=stats.get("triggers", 0),
+                 n_approaches=stats.get("approaches", 0),
+                 approach_successes=stats.get("approach_successes", 0),
+                 approach_plan_failures=stats.get("approach_plan_failures", 0),
+                 t_approaches_s=stats.get("approach_time_s", 0.0),
+                 t_failed_approaches_s=stats.get("failed_approach_time_s", 0.0),
+                 wall_approaches_s=getattr(search, "approach_wall_s", 0.0))
+        self.raw["approach_events"] = list(getattr(search, "approach_events", []))
         k = stats["detection_look"]
         before = [r for r in self.looks if k is None or r["look"] < k]
         last_before = before[-1] if before else None
@@ -565,6 +596,27 @@ class TrialRecorder:
         with open(tmp, "w") as f:
             json.dump(raw, f, indent=1, default=_json_default)
         os.replace(tmp, path)
+
+
+def _approach_fields(kind, trigger, closeup) -> dict:
+    """D-033 fields of one look record (None where not applicable)."""
+    out = {k: None for k in ("trigger_fired", "trigger_mass", "trigger_peak_mass",
+                             "trigger_peak_xyz", "trigger_suppressed", "approach_target",
+                             "approach_target_source", "closeup_outcome",
+                             "closeup_red_pixels", "closeup_red_points")}
+    if trigger is not None:
+        r = trigger.record()
+        out.update(trigger_fired=r["fired"], trigger_mass=r["mass"],
+                   trigger_peak_mass=r["peak_mass_all"], trigger_peak_xyz=r["peak_xyz"],
+                   trigger_suppressed=r["suppressed"])
+        if r["fired"]:
+            out.update(approach_target=r["target"], approach_target_source=r["target_source"])
+    if closeup is not None:
+        out.update(closeup_outcome=closeup.status,
+                   closeup_red_pixels=int(closeup.red_pixels),
+                   closeup_red_points=int(len(closeup.red_points)),
+                   approach_target=[round(float(v), 4) for v in closeup.target])
+    return out
 
 
 def _json_default(o):

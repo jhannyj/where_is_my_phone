@@ -141,6 +141,10 @@ class WristRgbdCamera:
         """Return masked, valid-depth points in world coordinates and the
         mask (depth in [MIN_RED_DEPTH, FAR); D-031 safety net)."""
         color, depth, X_WCamera = self.capture(q_base, q_arm)
+        points_world, mask = self._red_points(color, depth, X_WCamera)
+        return points_world, mask
+
+    def _red_points(self, color, depth, X_WCamera):
         points_world, mask, dropped = red_pixels_to_world(
             color, depth, X_WCamera, self.info, FAR)
         self.last_red_too_close = dropped
@@ -148,6 +152,24 @@ class WristRgbdCamera:
             print(f"WARNING: wrist camera: dropped {dropped} red pixels with depth "
                   f"< {MIN_RED_DEPTH} m (not the phone; D-031 safety net)", flush=True)
         return points_world, mask
+
+    def look(self, q_base: np.ndarray, q_arm: np.ndarray):
+        """One wrist frame as (SearchView, red points with valid depth): the
+        D-033 close-up needs the depth image (which belief cells it reached)
+        as well as the red cloud (found or not; Phase 2's input)."""
+        from wimp.perception.zed_detector import count_red_pixels
+        from wimp.search_voxel_map import SearchView
+
+        color, depth, X_WCamera = self.capture(q_base, q_arm)
+        depth = np.asarray(depth, dtype=float)
+        if depth.ndim == 3 and depth.shape[2] == 1:
+            depth = depth[:, :, 0]
+        points_world, _ = self._red_points(color, depth, X_WCamera)
+        # found is the caller's decision (D-033: enough red points for Phase 2).
+        view = SearchView(found=False, red_pixels=count_red_pixels(np.asarray(color)),
+                          depth=depth, X_WC=X_WCamera, info=self.info,
+                          robot_geometry_poses=[], color=np.asarray(color))
+        return view, points_world
 
 
 def estimate_phone_pose_from_top_surface(

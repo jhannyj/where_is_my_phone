@@ -33,6 +33,9 @@ def look_images(camera_dir):
 def _label(look_no, rec):
     if rec is None:
         return f"look {look_no}"
+    if rec.get("kind") == "closeup":      # D-033 wrist-camera close-up
+        return (f"look {look_no}: close-up {rec.get('closeup_red_points')} red pts "
+                f"{'FOUND' if rec.get('closeup_outcome') == 'found' else 'miss'}")
     n, thr = rec.get("red_pixels"), rec.get("threshold_px")
     tag = " DETECT" if rec.get("detected") else (" PARTIAL" if rec.get("partial") else "")
     return f"look {look_no}: {n}/{thr} px{tag}"

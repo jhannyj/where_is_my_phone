@@ -215,14 +215,14 @@ for the rest, and its depth return drops out (no data) with probability
 far objects lose their colour first and the phone's detection range shrinks
 with smoke (clear air: up to about 3 m; smoke 0.9: about 1.5 m).
 
-Run the full paired experiment inside Docker with a randomized room and
-reachable phone pose for each seed:
+Run the full paired experiment inside Docker, in the reference living room
+with a reachable phone pose sampled per seed (D-034):
 
 ```sh
 ./docker_run.sh python -m wimp.adding_noise.run_trials
-# a small pipeline check (24 runs with 4 workers):
-./docker_run.sh python -m wimp.adding_noise.run_trials --trials 3 --workers 4 \
-  --output-dir outputs/trials/layout_check
+# a small pipeline check (40 runs with 4 workers, about 10 min):
+./docker_run.sh python -m wimp.adding_noise.run_trials --trials 5 --workers 4 \
+  --output-dir outputs/trials/pilot
 ```
 
 By default this runs **50 paired trials** for visual-only and audio-visual
@@ -230,20 +230,37 @@ search at the smoke levels `0`, `0.3`, `0.6` and `0.9` (400 fetch runs;
 `--smoke-levels` picks other levels), each with a **60-look search budget**
 (D-032.1; `--steps`) and a **random start pose** (D-032.4; `--fixed-start`
 for the old fixed start). Trial *i* uses seed `--seed + i - 1` for every
-method and level. The seed fixes the furniture arrangement, reachable phone
-pose, start pose and red-pixel threshold (checked across runs by `pairing_ok`
-in the manifest). `--layout reference` reproduces the original fixed room
-with phones on the coffee table. Use `--surface any`, `floor`, or `furniture`
-to select the support sampler, including in the reference room. Trial runs never open
+method and level. The seed fixes the reachable phone pose, start pose and
+red-pixel threshold (checked across runs by `pairing_ok` in the manifest).
+The phone is sampled over every reachable surface of the reference room
+(`--surface any`, the default: floor or furniture top with probability 0.5
+each, then uniform over the reachable area of that kind; every draw is
+checked for a feasible known-pose fetch: inspection, grasp, parking, arm
+path). `--surface floor` / `furniture` restrict it; `--surface
+coffee_table` gives the old paired coffee-table poses. `phone_surface` and
+`phone_support` are in every row, and `summary_by_surface.csv` splits the
+summary by surface. Both methods use the D-033 approach on partial sighting
+(a wrist-camera close-up once the belief is confident about one spot);
+`--no-approach` turns it off for an ablation. Randomized rooms (D-027) stay
+available with `--layout random` (plus `--furniture-count`,
+`--aisle-width`) but are not the default. Trial runs never open
 Meshcat (`--no-meshcat`, and `MESHCAT_PORT` is removed from their
 environment), so parallel workers cannot collide on a port (K-4).
 
-For a single visual replay of seed 1 with the randomized layout and paired
-start used in a batch, run this inside the repo and open `localhost:7000`:
+For a single visual replay of a batch run (seed 2: a floor phone, at smoke
+0.9), run this inside the repo and open `localhost:7000`:
 
 ```sh
-./docker_run.sh python -m wimp.visual_fetch --layout random --seed 1 \
-  --random-start --smoke 0 --show-camera --wait
+./docker_run.sh python -m wimp.visual_fetch --random-phone --surface any --seed 2 \
+  --random-start --smoke 0.9 --show-camera --wait
+```
+
+A fixed floor phone that only the D-033 close-up finds in smoke (the
+"after" case of the D-033 check; add `--no-approach` for "before"):
+
+```sh
+./docker_run.sh python -m wimp.visual_fetch --phone 2.5 -3.0 10 --phone-top 0 \
+  --seed 2 --random-start --smoke 0.9 --show-camera --wait
 ```
 
 Use `wimp.audio_visual_fetch` for the paired method. Match the batch's
@@ -293,14 +310,20 @@ batch keeps what it has):
   not simulated), mean / median time-to-grasp over successes, mean looks
   (all runs), detection look and time (detecting runs), coverage metrics
   (looks before detection, or all looks if none detected), voxel
-  known-fraction, failed plans, timeouts and crashes.
+  known-fraction, failed plans, timeouts and crashes, and the D-033
+  counts (`detections_via_approach`, `approaches`, `approach_successes`,
+  `approach_plan_failures`, mean approaches and time in approaches).
+- `summary_by_surface.csv`: the same, per `phone_surface` (floor /
+  furniture).
 - `failures.csv`: per method and condition, the count of each outcome
   (`success` or a `failure_stage`).
 - `logs/<run_id>.log`: the full output of each run.
 - `raw/<run_id>.json` (+ `.npz`): the raw per-trial log (schema
   `wimp-trial-log/1`, documented in `wimp/trial_log.py`): the room, phone and
   reachability witness, along with one record per
-  look (pose, sim time, red pixels vs threshold, partial / detect, belief
+  look (`kind` search or D-033 `closeup`, pose, sim time, red pixels vs
+  threshold, partial / detect, the D-033 trigger check and close-up
+  outcome, belief
   entropy and max, belief mass at the true phone cell, coverage so far,
   voxel known-fraction, the audio measurement for method B), capped steps,
   search stats, base-motion reports, the executed timeline and phases,

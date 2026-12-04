@@ -11,6 +11,12 @@ Order of events (fixed 2026-12-03, K-2):
   4. Base holds. Arm: stow -> pregrasp, straight approach, gripper closes,
      lift, settle.
 
+D-033: a wrist-camera close-up during the search that did not find the phone
+holds the base while the arm goes to the camera posture and back
+(``search_arm``: (start time, arm trajectory) pairs on the search clock; the
+base holds are already in the search's base trajectories). A close-up that
+found the phone is the inspection of step 2, as after a normal detection.
+
 Before this, each pipeline built the timeline inline: the arm went to the
 inspection posture `inspection_drive_time` seconds after the *start of the
 run* (in the middle of the search drive), and the base never stopped at the
@@ -74,6 +80,23 @@ def _hold(q, duration):
     return sim.hold(q, duration) if duration > 1e-9 else None
 
 
+def arm_during_drive(q_arm_stow, duration, search_arm=()):
+    """Arm reference while the base drives (0 .. duration): stowed, except
+    for the D-033 close-up excursions in ``search_arm`` [(t_start, arm
+    trajectory from stow back to stow)]. Returns the list of segments."""
+    parts, t = [], 0.0
+    for t0, traj in sorted(search_arm, key=lambda e: e[0]):
+        if t0 < t - 1e-9:
+            raise ValueError(f"arm excursions overlap at t={t0:.3f} s")
+        parts.append(_hold(q_arm_stow, t0 - t))
+        parts.append(traj)
+        t = t0 + (traj.end_time() - traj.start_time())
+    if t > duration + 1e-6:
+        raise ValueError(f"arm excursion ends at {t:.3f} s, after the drive ({duration:.3f} s)")
+    parts.append(_hold(q_arm_stow, duration - t))
+    return _with_holds(parts)
+
+
 def build_fetch_timeline(
     drive_to_inspection: Sequence[PiecewisePolynomial],
     park_drive: PiecewisePolynomial,
@@ -89,10 +112,12 @@ def build_fetch_timeline(
     close_time: float = 1.5,
     settle_time: float = 1.5,
     gripper_ramp: float = 1.0,
+    search_arm: Sequence = (),
 ) -> FetchTimeline:
     """drive_to_inspection: base trajectories from the start pose to the
     inspection pose, in order. park_drive: inspection pose -> parking pose.
-    approach / lift: arm samples every dt (diff IK)."""
+    approach / lift: arm samples every dt (diff IK). search_arm: D-033
+    close-up arm excursions during the drive [(t_start, trajectory)]."""
     base_to_inspection = sim.concat_base(drive_to_inspection)
     t_inspection = base_to_inspection.end_time()
     q_inspection = end_pose(base_to_inspection)
@@ -113,7 +138,7 @@ def build_fetch_timeline(
 
     approach_traj = sim.smooth_samples(approach, dt)
     arm = sim.concat(_with_holds([
-        _hold(q_arm_stow, t_inspection),
+        *arm_during_drive(q_arm_stow, t_inspection, search_arm),
         arm_inspect,
         _hold(q_arm_stow, park_duration),
         arm_to_pregrasp,

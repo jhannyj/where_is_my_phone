@@ -43,7 +43,25 @@ anything wrong. Run one at a time (they edit the same files):
 | Verifier | Checks | Status |
 |---|---|---|
 | V5 | 0969aa5 against D-025, D-026, D-032, K-4 | done |
-| V6 | 6ce9fa5 against D-027 and agent 6's scope | **running** |
+| V6 | 6ce9fa5 against D-027 and agent 6's scope | stopped; partial work discarded (D-034: single room instead) |
+
+## After V6
+
+| # | Agent | Scope | Status |
+|---|---|---|---|
+| 7 | Approach on partial sighting + single room | D-033: belief-confidence trigger for the wrist-camera close-up; failed close-up updates belief and search resumes. D-034: runner defaults to the reference room with the phone on any reachable surface. Then pilot | done |
+
+**Status 2026-12-04: fixes done; ready for data collection.** Audio-only
+close-up triggers stay allowed (D-033). Remaining provisional values
+(D-025, D-026, D-032, D-033, D-034, marked 🟡) are kept as defaults and
+stated in the paper; revisit with the team if time allows.
+
+Data collection starts in a new chat:
+`./docker_run.sh python -m wimp.adding_noise.run_trials --trials 50 --workers 4`
+(reference room, phone on any reachable surface, 4 smoke levels x 2 methods,
+paired random starts, 60-look cap; ~2 h for 400 runs on an idle machine).
+Pilots for format reference: `outputs/trials/pilot_agent7/`. Headline
+analyses: success vs look budget, time-to-grasp vs smoke, split by surface.
 
 ## If a session ended mid-agent
 

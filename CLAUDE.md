@@ -59,10 +59,14 @@ the voxel map (OPEN-1; the voxel map built during search is used only for
 viewpoint occlusion, D-023). Smoke is distance-based haze on both cameras
 (D-029, `--smoke LEVEL`); the old image-blur proxy is a side experiment (E-9).
 
-Status 2026-12-04: `wimp.adding_noise.run_trials` runs paired 50-trial
+**Status 2026-12-04: fixes done, ready for data collection** (see
+`docs/FIX_PLAN.md` for the plan and the command). `wimp.adding_noise.run_trials` runs paired 50-trial
 comparisons over the smoke levels 0 / 0.3 / 0.6 / 0.9 (`--experiment blur`
-for the E-9 blur proxies), with seeded rooms and reachable phone placements
-(D-027), the D-032 protocol (60-look budget, turn to the view's heading
+for the E-9 blur proxies) in the single reference room with the phone
+sampled per seed over every reachable surface, floor or furniture (D-034;
+random rooms, D-027, only with `--layout random`), both methods with the
+D-033 approach on partial sighting (wrist close-up once the belief is
+confident; `--no-approach` = ablation), the D-032 protocol (60-look budget, turn to the view's heading
 before a look, paired random starts) and full logging:
 D-025 explored metrics, D-026 collision-checked success, one row per run
 plus a raw per-look log (see "Running a batch" below). Two 24-run pilots
@@ -124,14 +128,16 @@ and need their authors to confirm.
   `ContactMonitor`), `filmstrip.py` (search-camera images -> one PNG).
   Replays and outputs go to `outputs/` (gitignored).
 - **Running a batch:** `./docker_run.sh python -m wimp.adding_noise.run_trials
-  --trials 3 --workers 4` (default 50 trials x 4 smoke levels x 2 methods,
-  60 looks, paired random rooms/starts; trial runs never open Meshcat).
-  `--layout reference` replays the original room with coffee-table poses.
-  Output:
+  --trials 5 --workers 4` (default 50 trials x 4 smoke levels x 2 methods,
+  60 looks, reference room, phone sampled per seed over all reachable
+  surfaces (`--surface any|floor|furniture|coffee_table`), paired random
+  starts, D-033 on (`--no-approach` off); trial runs never open Meshcat).
+  `--layout random` uses the D-027 random rooms instead. Output:
   one folder `outputs/trials/<date-time>/` with `manifest.json`,
   `trials.csv` (one row per run: every TRIAL_METRICS key + `search_*` +
-  `motion_*`), `summary.csv`, `failures.csv`, `logs/`,
-  `raw/<run>.json|.npz`. Details in README ("Smoke experiment").
+  `motion_*`), `summary.csv`, `summary_by_surface.csv` (floor vs
+  furniture), `failures.csv`, `logs/`, `raw/<run>.json|.npz`. Details in
+  README ("Smoke experiment"). D-033 code: `wimp/search_approach.py`.
 - `data/calibration/` — versioned calibration data the code loads
   (`detection_range.json`), with its raw counts (CSV) and plot (PNG).
   Regenerate with `python -m wimp.calibrate_detection`.

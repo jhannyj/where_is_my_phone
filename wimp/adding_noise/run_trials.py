@@ -2,20 +2,26 @@
 
 Default: the proposal's smoke levels 0 / 0.3 / 0.6 / 0.9 (D-029 haze) x both
 methods x 50 seeds, 60-look search budget (D-032.1), paired random start
-poses (D-032.4), and one randomized room per seed (D-027). The E-9 blur proxies are a side experiment (--experiment
-blur). Run inside the Drake environment:
+poses (D-032.4), the single reference room (D-034) with the phone on any
+reachable surface of it (floor or furniture top, sampled per seed by
+wimp/phone_placement.py), and the D-033 approach on partial sighting in
+both methods. The E-9 blur proxies are a side experiment (--experiment
+blur); randomized rooms (D-027) stay selectable with --layout random.
+Run inside the Drake environment:
     python -m wimp.adding_noise.run_trials
     python -m wimp.adding_noise.run_trials --smoke-levels 0 0.9 --trials 10
-    python -m wimp.adding_noise.run_trials --trials 3 --workers 4 --output-dir outputs/trials/pilot
+    python -m wimp.adding_noise.run_trials --trials 5 --workers 4 --output-dir outputs/trials/pilot
+    python -m wimp.adding_noise.run_trials --surface floor          # floor phones only
+    python -m wimp.adding_noise.run_trials --no-approach            # ablation: no D-033
     python -m wimp.adding_noise.run_trials --experiment blur --modes color --sigmas 1.0
 
 Pairing: trial i uses seed = --seed + i - 1 for every method and condition.
-The seed fixes the layout, the phone pose on a reachable surface, the robot's
-start pose (drawn by the fetch script from the seed, --random-start) and the
-detector's red-pixel threshold (drawn from the seed), so the two methods and
-all smoke levels see the same room, start, phone and threshold for a seed. The
-runner checks this afterwards from the logged values (manifest
-"pairing_ok").
+The seed fixes the phone pose on a reachable surface (and the room, with
+--layout random), the robot's start pose (drawn by the fetch script from the
+seed, --random-start) and the detector's red-pixel threshold (drawn from the
+seed), so the two methods and all smoke levels see the same room, start,
+phone and threshold for a seed. The runner checks this afterwards from the
+logged values (manifest "pairing_ok").
 
 Output folder (one per batch; default outputs/trials/<date-time>/):
     manifest.json   git commit and dirty files, arguments, calibration hash,
@@ -23,6 +29,7 @@ Output folder (one per batch; default outputs/trials/<date-time>/):
     trials.csv      one row per run: runner fields, every TRIAL_METRICS key,
                     SEARCH_STATS as search_*, BASE_MOTION as motion_<phase>_*
     summary.csv     per method and condition: rates and means
+    summary_by_surface.csv   the same per phone surface (floor / furniture)
     failures.csv    per method and condition: count of each failure_stage
     logs/<run>.log  the run's full stdout / stderr
     raw/<run>.json  the run's raw trial log (per-look records, contacts,
@@ -85,6 +92,10 @@ DEFAULT_KERNEL_SIZE = 5
 # the runner free of Drake imports; tested).
 DEFAULT_STEPS = 60
 EXPERIMENTS = ("smoke", "blur")
+# Phone placement (D-034): sampled over the reachable surfaces (any / floor /
+# furniture, wimp/phone_placement.py), or the old paired coffee-table poses
+# (_phone_pose_for_seed; reference room only).
+SURFACES = ("any", "floor", "furniture", "coffee_table")
 # Each run stops itself (--time-limit-s) this long before the runner's hard
 # timeout, so it can still print TRIAL_METRICS and write its raw log.
 SOFT_TIMEOUT_MARGIN_S = 60.0
@@ -137,6 +148,7 @@ class RunOptions:
     layout: str = "reference"
     surface: str | None = None
     layout_config: LayoutConfig | None = None
+    approach: bool = True          # D-033 close-ups (False: --no-approach)
 
 
 def build_smoke_conditions(
@@ -249,6 +261,8 @@ def build_command(method, condition, seed, phone, steps, options: RunOptions,
         command += ["--surface", options.surface]
         if options.layout == "reference":
             command.append("--random-phone")
+    if not options.approach:
+        command.append("--no-approach")
     if options.random_start:
         command.append("--random-start")
     if not options.arrays:
@@ -401,20 +415,30 @@ SUMMARY_COLUMNS = (
     "mean_coverage_belief_weighted", "mean_coverage_soft",
     "mean_voxel_known_fraction", "mean_failed_plans", "mean_partial_sightings",
     "mean_turns_before_look", "timeouts", "crashes", "mean_wall_time_s",
+    # D-033 approach on partial sighting
+    "detections_via_approach", "approaches", "approach_successes",
+    "approach_plan_failures", "mean_approaches", "mean_t_approaches_s",
 )
 
 
-def _write_summary(rows: list[dict], path: Path) -> None:
+def _write_summary(rows: list[dict], path: Path, by_surface: bool = False) -> None:
+    """summary.csv (per method and condition), or with ``by_surface`` the same
+    per phone surface (first column ``phone_surface``)."""
     groups: dict[tuple, list[dict]] = {}
     for row in rows:
         key = (row["method"], float(row.get("smoke", 0.0) or 0.0), row["blur_mode"],
                row["sigma"], row["kernel_size"])
+        if by_surface:
+            key = (str(row.get("phone_surface") or "unknown"),) + key
         groups.setdefault(key, []).append(row)
 
+    columns = (("phone_surface",) if by_surface else ()) + SUMMARY_COLUMNS
     with path.open("w", newline="", encoding="utf-8") as file:
-        writer = csv.DictWriter(file, fieldnames=SUMMARY_COLUMNS)
+        writer = csv.DictWriter(file, fieldnames=columns)
         writer.writeheader()
-        for (method, smoke, mode, sigma, kernel_size), group in sorted(groups.items()):
+        for key, group in sorted(groups.items()):
+            surface_col = {"phone_surface": key[0]} if by_surface else {}
+            method, smoke, mode, sigma, kernel_size = key[1:] if by_surface else key
             n = len(group)
             successes = [r for r in group if _truthy(r.get("success"))]
             successful_times = [
@@ -426,6 +450,7 @@ def _write_summary(rows: list[dict], path: Path) -> None:
             coll_known = [r for r in group if r.get("collision_free") not in (None, "")]
             coll_free = sum(_truthy(r.get("collision_free")) for r in coll_known)
             writer.writerow({
+                **surface_col,
                 "method": method, "smoke": smoke, "blur_mode": mode, "sigma": sigma,
                 "kernel_size": kernel_size, "trials": n,
                 "detections": len(detected), "detection_rate": len(detected) / n,
@@ -448,6 +473,13 @@ def _write_summary(rows: list[dict], path: Path) -> None:
                 "timeouts": sum(_truthy(r.get("timed_out")) for r in group),
                 "crashes": sum(r.get("failure_stage") == "crash" for r in group),
                 "mean_wall_time_s": _mean(_num(group, "wall_time_s")),
+                "detections_via_approach": sum(r.get("detected_via") == "approach"
+                                               for r in group),
+                "approaches": int(sum(_num(group, "n_approaches"))),
+                "approach_successes": int(sum(_num(group, "approach_successes"))),
+                "approach_plan_failures": int(sum(_num(group, "approach_plan_failures"))),
+                "mean_approaches": _mean(_num(group, "n_approaches")),
+                "mean_t_approaches_s": _mean(_num(group, "t_approaches_s")),
             })
 
 
@@ -597,10 +629,13 @@ def main() -> None:
     parser.add_argument("--fixed-start", action="store_true",
                         help="start every run at the fixed default pose (-3.5, 0, 0) "
                              "instead of the paired random start (D-032.4)")
-    add_layout_args(parser, default="random")
-    parser.add_argument("--surface", choices=("any", "floor", "furniture"), default=None,
-                        help="phone support (random rooms default to any; reference uses "
-                             "the coffee table unless this option is given)")
+    add_layout_args(parser, default="reference")
+    parser.add_argument("--surface", choices=SURFACES, default="any",
+                        help="phone support, sampled per seed over the reachable surfaces "
+                             "(D-034; default any = floor or furniture top); coffee_table = "
+                             "the old paired coffee-table poses (reference room only)")
+    parser.add_argument("--no-approach", action="store_true",
+                        help="turn off the D-033 approach on partial sighting (ablation)")
     parser.add_argument("--no-arrays", action="store_true",
                         help="skip the per-run .npz (beliefs and observed cells per look)")
     parser.add_argument("--filmstrips", action="store_true",
@@ -631,6 +666,8 @@ def main() -> None:
         parser.error("--steps must be positive")
     if args.seed < 0:
         parser.error("--seed must be non-negative")
+    if args.surface == "coffee_table" and args.layout != "reference":
+        parser.error("--surface coffee_table needs --layout reference")
     blur_flags = [flag for flag, value in (
         ("--modes", args.modes), ("--sigmas", args.sigmas),
         ("--kernel-size", args.kernel_size),
@@ -660,7 +697,9 @@ def main() -> None:
         f"Experiment: {args.trials} paired trials x {len(args.methods)} methods "
         f"x {len(conditions)} conditions = {total_runs} runs "
         f"(workers={args.workers}, steps={args.steps}, "
-        f"layout={args.layout}, start={'fixed' if args.fixed_start else 'paired random'})",
+        f"layout={args.layout}, phone surface={args.surface}, "
+        f"start={'fixed' if args.fixed_start else 'paired random'}, "
+        f"approach (D-033)={'off' if args.no_approach else 'on'})",
         flush=True,
     )
     if args.dry_run:
@@ -689,7 +728,7 @@ def main() -> None:
     rows = []
     jobs = []
     run_number = 0
-    sampled_reference = args.layout == "reference" and args.surface is None
+    sampled_reference = args.surface == "coffee_table"
     for condition in conditions:
         for trial in range(1, args.trials + 1):
             seed = args.seed + trial - 1
@@ -705,8 +744,9 @@ def main() -> None:
                     camera_dir=(output_dir / "camera" / run_id) if args.filmstrips else None,
                     run_id=run_id,
                     layout=args.layout,
-                    surface=args.surface,
+                    surface=None if sampled_reference else args.surface,
                     layout_config=layout_config,
+                    approach=not args.no_approach,
                 )
                 jobs.append((method, condition, trial, seed, phone, logs_dir / f"{run_id}.log",
                              options))
@@ -729,6 +769,7 @@ def main() -> None:
             flush=True,
         )
         _write_summary(rows, output_dir / "summary.csv")
+        _write_summary(rows, output_dir / "summary_by_surface.csv", by_surface=True)
         _write_failures(rows, output_dir / "failures.csv")
 
     def _after(row, options):

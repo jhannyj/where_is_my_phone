@@ -38,6 +38,20 @@ cut at any smaller budget afterwards without re-running. Looks take no
 simulated time: the executed timeline only contains the base motions
 (``LOOK_TIME`` is a scoring constant of D-020).
 
+Approach on partial sighting (D-033, both methods): with ``approach`` (a
+wimp.search_approach.SearchApproach), after every look that does not detect
+the phone the D-033 trigger checks whether the belief is confident about one
+spot (at least P_APPROACH within R_APPROACH). If so, the next step is a
+wrist-camera close-up of that spot instead of a search-camera look (one
+look of the budget): found -> the search ends (``detected_via`` "approach")
+and Phase 2 continues from the close-up's wrist cloud; not found -> strong
+miss update of the cells the wrist image reached, the arm returns to stow
+and the search resumes; red pixels touching the wrist image border ->
+"recenter": the arm returns to stow and the next step is one more close-up
+centred on the red cloud. The close-up's arm motion is returned in
+``arm_events`` so the executed timeline holds the base while the arm moves.
+``approach=None`` is the search before D-033 (also ``--no-approach``).
+
 ``observer`` (evaluation only, e.g. wimp.trial_log.TrialRecorder) gets every
 look with the belief before and after it; it never changes the search.
 """
@@ -50,6 +64,7 @@ from typing import Callable, Optional
 
 import numpy as np
 
+from wimp import sim
 from wimp.fetch_timeline import end_pose
 from wimp.NBV_Selection import (
     observed_cells,
@@ -60,6 +75,12 @@ from wimp.NBV_Selection import (
 from wimp.perception.zed_detector import save_search_view_png
 from wimp.planning.base_planner import BASE_EDGE_RESOLUTION, time_parameterize
 from wimp.planning.diff_drive import YAW_WEIGHT
+from wimp.search_approach import (
+    TriggerCheck,
+    closeup_observed_cells,
+    red_depth_target,
+    update_after_closeup_miss,
+)
 
 # Default search-step limit (looks) of both fetch scripts and run_trials.
 # D-032.1 (Jhanny, 2026-12-04): a generous cap of 60 looks; the detection's
@@ -217,6 +238,18 @@ class SearchResult:
     detection_look: Optional[int] = None             # 1-based look that detected
     detection_time_s: Optional[float] = None         # simulated time of that look
     search_time_s: float = 0.0         # simulated duration of all search motion
+    # D-033 approach on partial sighting
+    detected_via: str = ""             # "search_threshold" / "approach" ("" = not detected)
+    triggers: int = 0                  # trigger fired (incl. close-ups not executed)
+    approaches: int = 0                # close-ups taken (each is one look)
+    approach_successes: int = 0        # close-ups that found the phone (0 or 1)
+    approach_plan_failures: int = 0    # trigger fired, but no reachable close-up
+    approach_time_s: float = 0.0       # simulated time in close-ups (drive + arm)
+    failed_approach_time_s: float = 0.0    # ... of close-ups that did not end the search
+    approach_wall_s: float = 0.0       # wall time planning / rendering close-ups
+    closeup: object = None             # the CloseUpResult that found the phone
+    arm_events: list = field(default_factory=list)       # (t_start, arm traj) during search
+    approach_events: list = field(default_factory=list)  # one dict per trigger (raw log)
 
     def stats(self) -> dict:
         """Search counters for the run's logs (SEARCH_STATS line)."""
@@ -235,6 +268,13 @@ class SearchResult:
             "detection_time_s": (None if self.detection_time_s is None
                                  else round(float(self.detection_time_s), 3)),
             "search_time_s": round(float(self.search_time_s), 3),
+            "detected_via": self.detected_via,
+            "triggers": self.triggers,
+            "approaches": self.approaches,
+            "approach_successes": self.approach_successes,
+            "approach_plan_failures": self.approach_plan_failures,
+            "approach_time_s": round(float(self.approach_time_s), 3),
+            "failed_approach_time_s": round(float(self.failed_approach_time_s), 3),
         }
 
 
@@ -258,16 +298,21 @@ def run_search(
     camera_dir: Optional[str] = None,
     turn_before_look: bool = True,
     observer=None,
+    approach=None,
 ) -> SearchResult:
     """Greedy D-020 search over the whole room (D-031); see the module doc.
 
     ``before_step(step, q_base, belief) -> belief`` runs once at the start of
     every step (audio-visual: one fresh audio measurement at the current
     pose); None for vision-only search. ``camera_dir``, if given, gets every
-    look's colour image as look_NN.png (--show-camera). ``turn_before_look``
-    (D-032.2) turns to the chosen view's heading when a move stops short.
-    ``observer.on_look(...)`` / ``observer.on_capped_step(...)``, if given,
-    receive every look / capped step for evaluation (wimp/trial_log.py).
+    look's colour image as look_NN.png (--show-camera; a close-up saves its
+    wrist image). ``turn_before_look`` (D-032.2) turns to the chosen view's
+    heading when a move stops short. ``approach``
+    (wimp.search_approach.SearchApproach) enables the D-033 close-ups; None
+    is the search before D-033. ``observer.on_look(...)`` /
+    ``observer.on_capped_step(...)``, if given, receive every look (search
+    looks and close-ups, ``kind``) / capped step for evaluation
+    (wimp/trial_log.py).
     """
     q_arm_stow = ps.arm_stow()
     b = np.asarray(belief, dtype=float)
@@ -275,10 +320,113 @@ def run_search(
     res = SearchResult(found=False, q_base=q_base, belief=b, base_trajs=[],
                        full_path=[q_base.copy()], belief_history=[], steps_limit=steps)
     t_sim = 0.0      # simulated time on the executed timeline (base motions only)
+    pending = None   # D-033: trigger that fired; its close-up is the next step
+    t_search_end = None   # search phase ends where a successful close-up starts
     for step in range(steps):
         if before_step is not None:
             b = before_step(step, q_base, b)
         res.belief_history.append((step, b.copy()))
+
+        # D-033: the trigger fired after the last look; this step is the
+        # wrist-camera close-up of its spot instead of a search look.
+        if pending is not None:
+            check, pending = pending, None
+            event = {"step": step, "look": None, "target": _r(check.target),
+                     "target_source": check.target_source, "mass": round(check.mass, 6),
+                     "t_start_s": round(t_sim, 4)}
+            res.approach_events.append(event)
+            # At most one re-centring per trigger (search_approach, point 3).
+            cu = approach.closeup(q_base, check.target,
+                                  recenter=check.target_source != "closeup_red")
+            res.approach_wall_s += cu.wall_s
+            event["wall_s"] = round(cu.wall_s, 3)
+            # Whatever happens, this spot needs new evidence to trigger again.
+            approach.trigger.suppress(check.target, res.partial_sightings)
+            if cu.status == "no_plan":
+                # Like a failed base plan (D-031): no look, no step used; the
+                # step continues with a normal search look.
+                res.approach_plan_failures += 1
+                event["outcome"] = "no_plan"
+                print(f"Step {step:2d} (approach): no reachable close-up of "
+                      f"{np.round(check.target, 2)} (D-033); searching on", flush=True)
+            else:
+                t_start = t_sim
+                res.approaches += 1
+                res.looks += 1
+                res.base_trajs.append(cu.drive)
+                res.full_path.extend(cu.inspection.base_plan.path[1:])
+                t_sim += _duration(cu.drive)
+                q_base = end_pose(cu.drive)
+                t_look = t_sim + _duration(cu.arm_to_inspection)
+                res.look_times.append(t_look)
+                if camera_dir is not None:
+                    save_search_view_png(cu.view, os.path.join(camera_dir,
+                                                               f"look_{res.looks:02d}.png"))
+                event.update(look=res.looks, outcome=cu.status, red_pixels=cu.red_pixels,
+                             red_points=int(len(cu.red_points)),
+                             inspection_base=_r(cu.inspection.q_base))
+                print(f"Step {step:2d} (approach): close-up of {np.round(check.target, 2)} "
+                      f"from base {np.round(q_base, 2)} | wrist red_pixels={cu.red_pixels}, "
+                      f"red depth points={len(cu.red_points)} / {approach.closeup.min_red_points}"
+                      f" | {cu.status.upper() if cu.found else cu.status.replace('_', ' ')} (D-033)",
+                      flush=True)
+                if cu.found:
+                    res.found = True
+                    res.stop_reason = "detected"
+                    res.detected_via = "approach"
+                    res.approach_successes += 1
+                    res.closeup = cu
+                    res.detection_look = res.looks
+                    res.detection_time_s = t_look
+                    res.approach_time_s += t_look - t_start
+                    event["t_end_s"] = round(t_look, 4)
+                    t_search_end = t_start
+                    _observe(observer, res, step, t_look, q_base, -1, cu.inspection.q_base,
+                             check.mass, [], 0.0, "closeup", cu.view, detector, cells,
+                             b, b, None, search_map, kind="closeup", closeup=cu)
+                    break
+                # Not found: hold the base while the arm goes up, looks and
+                # comes back; strong miss on the cells the wrist image reached.
+                arm = sim.concat([cu.arm_to_inspection,
+                                  sim.hold(cu.inspection.q_arm, approach.closeup.hold),
+                                  cu.arm_return])
+                res.arm_events.append((t_sim, arm))
+                res.base_trajs.append(sim.hold(q_base, _duration(arm)))
+                t_sim += _duration(arm)
+                res.approach_time_s += t_sim - t_start
+                res.failed_approach_time_s += t_sim - t_start
+                event["t_end_s"] = round(t_sim, 4)
+                b_before = b
+                if cu.status == "recenter":
+                    # The phone is in the image but touches its border: no
+                    # belief update (it was seen); the next step is a
+                    # close-up centred on its red cloud.
+                    nxt = TriggerCheck(fired=True, mass=check.mass, peak_xyz=check.peak_xyz,
+                                       peak_mass_all=check.peak_mass_all, suppressed=False,
+                                       target=cu.recenter_target, target_source="closeup_red",
+                                       red_points=int(len(cu.red_points)))
+                    if step + 1 < steps:
+                        pending = nxt
+                    else:
+                        res.approach_events.append(
+                            {"step": step, "look": None, "target": _r(nxt.target),
+                             "target_source": nxt.target_source, "mass": round(nxt.mass, 6),
+                             "outcome": "no_budget"})
+                    _observe(observer, res, step, t_look, q_base, -1, cu.inspection.q_base,
+                             check.mass, [], 0.0, "closeup", cu.view, detector, cells,
+                             b_before, b, None, search_map, kind="closeup", closeup=cu)
+                    print(f"Step {step:2d} (approach): red pixels touch the wrist image border;"
+                          f" re-centring on {np.round(cu.recenter_target, 2)} next (D-033)",
+                          flush=True)
+                    continue
+                b, info = update_after_closeup_miss(b, cells, cu.view)
+                _observe(observer, res, step, t_look, q_base, -1, cu.inspection.q_base,
+                         check.mass, [], 0.0, "closeup", cu.view, detector, cells,
+                         b_before, b, info, search_map, kind="closeup", closeup=cu)
+                print(f"Step {step:2d} (update): close-up strong miss (D-033) | belief on "
+                      f"observed cells {info['mass_observed_before']:.3f} -> "
+                      f"{info['mass_observed_after']:.3f}", flush=True)
+                continue
 
         # Choose a view and a motion toward it. A view the base cannot plan
         # to is banned and the next-best one is tried in the same step.
@@ -355,7 +503,7 @@ def run_search(
         res.views.append(view)
         res.look_times.append(t_sim)
         if camera_dir is not None:
-            save_search_view_png(view, os.path.join(camera_dir, f"look_{len(res.views):02d}.png"))
+            save_search_view_png(view, os.path.join(camera_dir, f"look_{res.looks + 1:02d}.png"))
         t0 = time.time()
         search_map.integrate_view(view)
         res.time_map_s += time.time() - t0
@@ -373,6 +521,7 @@ def run_search(
                   flush=True)
             res.found = True
             res.stop_reason = "detected"
+            res.detected_via = "search_threshold"
             res.detection_look = res.looks
             res.detection_time_s = t_sim
             _observe(observer, res, step, t_sim, q_base, v, goal_pose, chance,
@@ -388,13 +537,37 @@ def run_search(
         b_before = b
         b, info = update_after_look(b, view.red_pixels, q_base, cells, view, counts)
         res.partial_sightings += view.red_pixels > 0
+        # D-033 trigger: is the belief now confident about one spot?
+        check = None
+        if approach is not None:
+            check = approach.trigger.check(b, res.partial_sightings)
+            if check.fired:
+                res.triggers += 1
+                target, n_red = red_depth_target(view)
+                check.red_points = n_red
+                if target is not None:
+                    check.target, check.target_source = target, "red_depth"
+                print(f"Step {step:2d} (trigger): belief mass {check.mass:.3f} within "
+                      f"{approach.trigger.radius:g} m of {np.round(check.peak_xyz, 2)} "
+                      f">= {approach.trigger.p_approach:g}; close-up of "
+                      f"{np.round(check.target, 2)} ({check.target_source}) next (D-033)",
+                      flush=True)
+                if step + 1 < steps:
+                    pending = check
+                else:
+                    res.approach_events.append(
+                        {"step": step, "look": None, "target": _r(check.target),
+                         "target_source": check.target_source, "mass": round(check.mass, 6),
+                         "outcome": "no_budget"})
         _observe(observer, res, step, t_sim, q_base, v, goal_pose, chance,
                  failed_views, turn_rad, turn_status, view, detector, cells,
-                 b_before, b, info, search_map)
+                 b_before, b, info, search_map, trigger=check)
         print(
             f"Step {step:2d} (update): count-aware (D-030), n={view.red_pixels}"
             f"{' PARTIAL SIGHTING' if view.red_pixels > 0 else ''} | belief on observed "
-            f"cells {info['mass_observed_before']:.3f} -> {info['mass_observed_after']:.3f}",
+            f"cells {info['mass_observed_before']:.3f} -> {info['mass_observed_after']:.3f}"
+            + ("" if check is None else f" | peak mass within {approach.trigger.radius:g} m "
+               f"{check.peak_mass_all:.3f}"),
             flush=True,
         )
         # D-020: ban the views actually looked from (position and heading),
@@ -403,29 +576,48 @@ def run_search(
     else:
         res.stop_reason = res.stop_reason or "step limit"
 
-    res.search_time_s = t_sim
+    res.search_time_s = t_sim if t_search_end is None else t_search_end
     res.q_base, res.belief = q_base, b
     print(
         f"Search map: {search_map.n_views} views integrated in {res.time_map_s:.1f} s; "
         f"viewpoint selection {res.time_select_s:.1f} s; {res.partial_sightings} partial "
-        f"sightings; {res.failed_plans} failed plans ({res.capped_steps} capped steps)",
+        f"sightings; {res.failed_plans} failed plans ({res.capped_steps} capped steps)"
+        + ("" if approach is None else
+           f"; {res.approaches} close-ups ({res.approach_successes} found, "
+           f"{res.approach_plan_failures} not plannable, {res.approach_wall_s:.1f} s)"),
         flush=True,
     )
     print("SEARCH_STATS " + json.dumps(res.stats()), flush=True)
     return res
 
 
+def _duration(traj) -> float:
+    return float(traj.end_time() - traj.start_time())
+
+
+def _r(x, nd=4):
+    return None if x is None else [round(float(v), nd) for v in np.asarray(x).ravel()]
+
+
 def _observe(observer, res, step, t_sim, q_base, v, goal_pose, chance, failed_views,
              turn_rad, turn_status, view, detector, cells, b_before, b_after, info,
-             search_map):
-    """Hand one look to the evaluation observer (no effect on the search)."""
+             search_map, kind="search", trigger=None, closeup=None):
+    """Hand one look to the evaluation observer (no effect on the search).
+    ``kind`` "closeup" (D-033): ``view`` is the wrist frame and the observed
+    cells are those the wrist depth image reached."""
     if observer is None:
         return
-    rng_m, observed = observed_cells(q_base, cells, view)
+    if kind == "closeup":
+        rng_m, observed = closeup_observed_cells(cells, view)
+    else:
+        rng_m, observed = observed_cells(q_base, cells, view)
+    extra = {}
+    if kind != "search" or trigger is not None or closeup is not None:
+        extra = dict(kind=kind, trigger=trigger, closeup=closeup)
     observer.on_look(
         look=res.looks, step=step, t_sim=t_sim, pose=np.asarray(q_base, float),
         view_index=int(v), view_pose=np.asarray(goal_pose, float), chance=chance,
         failed_views=list(failed_views), turn_rad=turn_rad, turn_status=turn_status,
         view=view, threshold=detector.minimum_red_pixels, rng_m=rng_m,
         observed=observed, belief_before=b_before, belief_after=b_after,
-        update_info=info, search_map=search_map)
+        update_info=info, search_map=search_map, **extra)

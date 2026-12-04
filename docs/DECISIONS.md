@@ -1985,6 +1985,276 @@ after 6ce9fa5 (random rooms) plus the V5 fixes (D-025, D-026, below):
   choices above (D-025, D-026, D-032.2, D-032.4).
 - *Floor phones in heavy smoke* (V5 pilot, above): reachable views may never
   reach the threshold while the planner's pooled model predicts they will.
+  *Addressed by D-033 (2026-12-04):* a confident belief now triggers a
+  wrist-camera close-up. Floor phones that partial sightings had localised
+  went from 0/16 to 14/16 detected (D-033 evidence).
+
+## D-033 Approach on partial sighting ✅ (decided 2026-12-04, implemented 2026-12-04; provisional values 🟡)
+
+**Context (floor-phone issue, D-032 open item from V5):** in smoke the phone
+is only detected from about 1.2 m, but a phone on the floor slides below the
+search camera's image (0.9 m high, pitched 20° down) before the robot gets
+that close. The robot keeps partially seeing it (up to 72 red pixels vs a
+threshold of 87, from 1.24–1.35 m) and never reaches the threshold, while
+the planner keeps predicting success. This caused 4 of 5 failures in V5's
+pilot, for both methods.
+
+| Option | Pros | Cons |
+|---|---|---|
+| Tilt the camera / point the wrist camera down when looking | Physical fix | Re-calibration; changes the sensor setup |
+| **Approach on partial sighting: go to the D-017 wrist-camera close-up once the belief is confident about a spot** | Small; uses the partial sightings and the existing close-up; also helps partly visible tabletop phones | One more threshold to justify |
+| Make the planner aware of the blind spot | Principled | More modeling work |
+| Never place the phone on the floor | Trivial | Hides a realistic case |
+| Leave it, report as failure mode | No work | Blurs the method comparison |
+
+**Decision (Jhanny):** approach on partial sighting.
+- **Trigger: belief is confident.** Approach when the search belief (already
+  updated by the D-030 count-aware rule) puts at least a threshold of
+  probability near one spot (e.g. ≥ 50 % within 0.3 m; provisional).
+  Repeated partial sightings build up to it; one strong one can trigger it.
+  Rejected: a single count close to the threshold (ignores earlier looks);
+  N partial sightings (slower, arbitrary N).
+- **If the close-up does not find the phone: update the belief and resume
+  search.** The close-up counts as a strong look (lowers belief around that
+  spot) and uses search budget. Rejected: banning the spot (a wrong ban
+  can make the phone unfindable).
+- Both methods use it (method A stays audio-free).
+
+Implemented after V6, before data collection.
+
+**Implementation (agent 7, 2026-12-04).** `wimp/search_approach.py`, wired
+into the shared loop `wimp/search_loop.py` (`run_search(approach=...)`);
+both fetch scripts build it with `make_search_approach` (`--no-approach`
+turns it off, for an ablation).
+1. *Trigger.* After every search look that does not detect the phone, after
+   the D-030 update: for every belief cell c, the belief mass within
+   `R_APPROACH` = 0.3 m of c (3-D distance between cell centres). If the
+   largest mass is ≥ `P_APPROACH` = 0.5, the next step is a close-up of that
+   spot instead of a search look. If the budget has no step left, the
+   trigger is logged as `no_budget`.
+2. *Target.* 🟡 If the triggering look has ≥ 20 red pixels with valid depth,
+   the target is their median, the D-017 handoff estimator on the same image.
+   Otherwise it is the belief-weighted mean of the cells within 0.3 m of the
+   peak cell.
+3. *Close-up* = the D-017 path. `find_inspection_plan` (wrist camera 0.5 m
+   above the target, looking down), drive with the arm stowed, arm up, one
+   wrist RGB-D frame with the trial's smoke. **Found** means ≥ 20 red pixels
+   with valid depth, the minimum the existing Phase 2 needs. The fetch then
+   continues with the grasp pipeline from that wrist cloud (pose estimate,
+   grasps, parking, ...), exactly as after a normal detection: no second
+   inspection, and method B skips D-018 (`phase2.handoff` = "approach").
+   🟡 *Re-centre.* If any red pixel lies within `EDGE_MARGIN_PX` = 3 px of
+   the wrist image border, the phone may be cut off. The close-up is then
+   "recenter": no belief update (the phone was seen), the arm returns to
+   stow, and the next step is one more close-up centred on the median of
+   the red cloud. That second close-up may not re-centre again. Added after
+   the first pilot: its only two grasp failures were close-ups 0.37–0.49 m
+   off the phone that saw it at the image edge. Their pose estimates were
+   5–6 cm and 62–83° off, and the gripper closed beside the phone.
+4. *Not found.* 🟡 Strong miss: every belief cell the wrist depth image
+   reached (D-023 test with the D-031 3×3 window, < `FAR`) is multiplied by
+   `CLOSEUP_MISS_FACTOR` = 1 − `MAX_DETECT` = 0.05 relative to the rest,
+   then the belief is normalised. This is the D-020/D-030 miss factor; the
+   D-030 count model at ~0.5 m gives the same factor, because a phone there
+   shows hundreds of red pixels. The close-up is one look and one step of the
+   60-look budget. On the executed timeline the base holds while the arm
+   goes up, holds 0.5 s and returns to stow along its own path (an arm
+   excursion during the search phase, `fetch_timeline.arm_during_drive`).
+   The search resumes from the close-up's base pose.
+   A close-up that cannot be planned uses no step (like a failed base plan,
+   D-031); the step goes on with a normal search look.
+5. *No immediate re-trigger.* 🟡 After a close-up, or a close-up that could
+   not be planned, peaks within 0.3 m of its target cannot trigger again
+   until a new partial sighting (a search look with 0 < n < threshold).
+6. *Both methods.* Nothing in it uses audio. In method B the belief includes
+   the audio updates (D-031), so audio alone can make the belief confident
+   and trigger a close-up. **Decided by Jhanny (2026-12-04): keep audio-only
+   triggers allowed.** In the agent-7 pilot they were 21 of method B's 30
+   triggers and the main way audio helps when the camera cannot see the
+   phone (B 5/5 at smoke 0.9); the 10 wasted close-ups show up in
+   time-to-grasp. Rejected: require ≥ 1 red pixel in the triggering look.
+7. *Logging.*
+   - Per look (`LOOK_KEYS`): `kind` (search / closeup), `trigger_fired`,
+     `trigger_mass`, `trigger_peak_mass`, `trigger_peak_xyz`,
+     `trigger_suppressed`, `approach_target(_source)`, `closeup_outcome`,
+     `closeup_red_pixels`, `closeup_red_points`.
+   - `raw.approach_events`: one per trigger, with its outcome.
+   - TRIAL_METRICS / CSV: `detected_via` (search_threshold / approach),
+     `n_triggers`, `n_approaches`, `approach_successes`,
+     `approach_plan_failures`, `t_approaches_s`, `t_failed_approaches_s`,
+     `wall_approaches_s`, `approach_enabled`.
+   - `summary.csv` and `summary_by_surface.csv`: `detections_via_approach`,
+     `approaches`, ...
+
+**Provisional choices (🟡, need team confirmation) and alternatives:**
+- P = 0.5 within R = 0.3 m. 0.5 means "more likely here than everywhere
+  else together". 0.3 m is about half the wrist footprint at 0.5 m
+  (0.58 × 0.77 m), so a phone anywhere in the disc is in the close-up image.
+  Alternatives: a higher P (fewer wasted close-ups, later detections); R
+  tied to the footprint.
+- Target from red depth, else the belief peak. Alternative: always the
+  belief peak (one rule, but it ignores a direct measurement).
+- Strong miss with factor 0.05 on the reached cells. Alternative: the D-030
+  count likelihood at the wrist camera's range. It gives about the same
+  factor, needs a wrist-camera count model we do not have, and would need
+  calibration.
+- Suppression until a new partial sighting. Alternatives: a fixed cool-down
+  in looks; no suppression (relies on the strong miss alone; with a belief
+  propped up by audio it could loop).
+- Audio can trigger in method B. Alternative: require at least one red pixel
+  in the triggering look, or any partial sighting so far. This keeps
+  close-ups vision-triggered in both methods, so B's advantage would be only
+  in where it looks.
+- Found = 20 wrist red points. Alternative: the search detector's
+  threshold. The wrist image is at 0.5 m, so any visible phone gives
+  hundreds.
+- Re-centre when red touches the border (3 px), at most once. Alternatives:
+  - always re-centre when the cloud's median is more than ~0.1 m from the
+    image centre (costs a close-up in several runs that grasped fine with
+    0.26–0.32 m target errors);
+  - accept the cut-off cloud (the first pilot: 2/40 grasp failures);
+  - fit the phone's known size to a partial cloud.
+
+**Evidence: a floor phone that fails before and succeeds after** (seed 2,
+paired random start, reference room, `--phone X Y YAW --phone-top 0`,
+logs in the agent-7 scratchpad `before_scan/`, `after_scan/`). Four floor
+poses, both methods, smoke 0.6 and 0.9:
+- *Before* (HEAD 11c11c8): 0/16 detected. All 16 were `not_detected` (60
+  looks or "no view left"), each with 7–43 partial sightings, except
+  pose (−1.7, −3.4) vision at 0.9 with 0.
+- *After* (with the re-centre rule): 14/16 detected, all through a close-up
+  after 1–2 partial sightings; 13/16 succeeded.
+  - Two misses (vision only, smoke 0.9, poses (−1.7, −3.4) and
+    (−2.5, 2.5)) never saw a red pixel in 60 looks, so nothing could
+    trigger.
+  - One grasp slipped: pose (0, 2.5), vision, smoke 0.6. The pose estimate
+    was 3 mm off, the gripper touched the phone, and the phone stayed on
+    the floor (`not_lifted`). This is a grasp-execution issue, not D-033
+    (see E-6).
+- *Pose (2.5, −3.0, 10°)*:
+
+  | method, smoke | before | after |
+  |---|---|---|
+  | A, 0.6 | not detected (60 looks, 23 partial) | success, detected at look 27 by a close-up, time-to-grasp 116 s |
+  | A, 0.9 | not detected (60, 27) | success, look 16, 86 s |
+  | B, 0.6 | not detected (60, 43) | success, look 7, 54 s |
+  | B, 0.9 | not detected (38, 22) | success, look 8 (a re-centred second close-up), 58 s |
+
+  With `--no-approach` on the new code, all four runs repeat HEAD exactly
+  (same looks and partial sightings), so the loop refactor changed nothing
+  else. Before the re-centre rule, B at 0.9 had lifted the phone 13.8 cm,
+  but it ended 3.2 cm from the pads: the cut-off cloud gave a 2.5 cm pose
+  error.
+
+**Pilot** (`run_trials --trials 5 --workers 4`, seeds 0–4: two
+coffee-table phones (0, 1) and three floor phones (2, 3, 4), smoke
+0/0.3/0.6/0.9, both methods; `outputs/trials/pilot_agent7/`). 40/40 rows
+and raw logs, `pairing_ok`, 11 min wall with 4 workers (about 64 s per
+run).
+
+| method | smoke 0 | 0.3 | 0.6 | 0.9 | floor | furniture |
+|---|---|---|---|---|---|---|
+| A vision | 5/5 | 5/5 | 5/5 | 3/5 | 10/12 | 8/8 |
+| B audio-visual | 5/5 | 5/5 | 5/5 | 5/5 | 12/12 | 8/8 |
+
+- Mean time-to-grasp over successes:
+  - A: 39 / 82 / 85 / 70 s;
+  - B: 43 / 47 / 53 / 54 s.
+- Mean looks: A 5.8 / 13.8 / 19.2 / 33.8; B 3.8 / 4.6 / 5.4 / 5.6.
+- Failures: only A at smoke 0.9 on floor seeds 2 and 4. Both were
+  `not_detected` after 60 looks with 0 partial sightings, so D-033 never
+  had anything to act on.
+- Close-ups:
+  - A: 6 taken, 6 found the phone. 6 of 20 detections came through a
+    close-up (5 of 10 on the floor).
+  - B: 25 taken: 12 found the phone, 3 re-centred, 10 did not find it.
+    12 of 20 detections came through a close-up (9 of 12 on the floor).
+  - B also had 5 triggers with no reachable close-up.
+  - 21 of B's 30 triggers came from the belief peak with no red in the
+    triggering look, i.e. mostly from audio. A's 6 were 4 red-depth and 2
+    belief-peak triggers, with no misses. So B spends close-ups on
+    audio-only guesses; see the "red pixels required" alternative.
+- A first pilot without the re-centre rule had 36/40. Its two extra
+  failures were B floor phones with cut-off close-ups (`not_lifted`); the
+  rule fixed both.
+- The pilot is only 5 seeds: these are smoke tests of the pipeline, not
+  results.
+
+## D-034 Experiments use the single reference room; phone on any reachable surface ✅ (decided 2026-12-04, implemented 2026-12-04; weighting provisional 🟡)
+
+**Supersedes D-027 for data collection.** Jhanny decided to drop randomized
+room layouts and run all experiments in the reference living room. The
+random-layout code from 6ce9fa5 stays in the repo (`--layout random`) but is
+not used; V6's partial verification of it was discarded unreviewed.
+
+**Phone placement:** sampled per seed over every reachable surface of the
+reference room (floor and furniture tops, grasp feasibility checked), the
+same for both methods. `phone_support` is logged so results are reported
+overall and split by surface (floor vs. furniture). Reasoning (for the
+report): a single hiding spot measures one configuration rather than
+search; excluding the floor would be a selection bias, and D-033 handles
+the floor case.
+
+Rejected: furniture tops only (selection bias); coffee table only (one
+configuration).
+
+**Consequence:** results hold for one room; generalization across rooms is
+future work (E-15, E-18 were tied to D-027).
+
+**Implementation (agent 7, 2026-12-04).**
+- *Runner.* `run_trials` defaults to `--layout reference --surface any`.
+  The fetch scripts get `--random-phone --surface any` and sample the phone
+  themselves (`wimp/phone_placement.py`, `sample_reachable_phone(...,
+  layout=None)`).
+  - `--surface floor|furniture` restricts the surface.
+  - `--surface coffee_table` keeps the old paired coffee-table poses.
+  - `--layout random` is the D-027 rooms.
+  - `--no-approach` is the D-033 ablation.
+  - New output: `summary_by_surface.csv`.
+- *Draw.* The draw comes from the stream `[72, seed]` and depends only on
+  the seed and the paired start pose, so both methods and all smoke levels
+  get the same phone. `pairing_ok` checks this, with `phone_surface` and
+  `phone_support` in every row. Each draw must:
+  - fit on the support, with nothing in the 0.5 m column above it
+    (`not_clear`);
+  - be ≥ 1.2 m from the start (`near_start`);
+  - allow a feasible known-pose fetch with the real planners: reachable
+    wrist inspection (`no_inspection`), collision-free top-down grasps
+    (`no_grasp`), a reachable parking pose (`no_parking`), an arm path
+    stow → pregrasp (`no_arm_path`).
+
+  Rejections are counted by reason and by support, and logged in
+  `config.phone_placement`. The detection calibration is unchanged.
+- *Weighting.* 🟡 With `--surface any` the seed first draws floor or
+  furniture (0.5 / 0.5, `SURFACE_WEIGHTS`). Retries keep that kind and pick
+  a support of the kind in proportion to its usable area, then a uniform
+  position and yaw. So placed phones are floor or furniture with p = 0.5,
+  uniform over the reachable area of that kind.
+  - A first version drew the kind again at every retry. Over seeds 0–99 that
+    gave 87 floor / 13 furniture, because furniture draws are mostly
+    rejected. It was replaced.
+  - Alternatives: area-weighted over all surfaces (floor ≈ 96 %); uniform
+    over support boxes (D-027's rule, which counts the couch 4×); uniform
+    over furniture pieces; fixed per-surface quotas per batch.
+- *Distribution, seeds 0–99* (random start per seed, as in run_trials):
+  - **45 floor, 55 furniture** (52 coffee table, 3 couch seat, 0 TV shelf).
+  - 823 draws for 100 phones: **723 rejected (88 %)**, by reason:
+    `no_inspection` 365, `not_clear` 339, `near_start` 12, `no_parking` 7
+    (`no_grasp` and `no_arm_path` 0).
+  - By support:
+
+    | support | ok | no_inspection | not_clear | other rejections |
+    |---|---|---|---|---|
+    | couch seat | 3 | 271 | 217 | 11 (no_parking 7, near_start 4) |
+    | coffee table | 52 | 89 | – | 5 (near_start) |
+    | TV shelf | 0 | 5 | 118 | – |
+    | TV top | 0 | – | 2 | – |
+    | floor | 45 | – | 2 | 3 (near_start) |
+
+  - In practice "furniture" means the coffee table. The couch seat is rarely
+    reachable for the top-down wrist view (the coffee table blocks the base
+    in front of it), and the TV shelf has the TV above it.
+  - Sampling takes 23 s per seed on average, at most 170 s, inside each run.
 
 ## Planned experiments (to revisit once real challenges show up)
 
@@ -2109,6 +2379,20 @@ with different flags plus a pandas cut of `trials.csv`.
   time*. The planner currently knows the trial's smoke level. Compare with a
   planner that always uses the clear-air model, to see how much that
   assumption matters.
+- **E-21 D-033 ablation and values** (added 2026-12-04, agent 7). Run the
+  same seeds with `--no-approach`, to separate what the close-up adds per
+  method and surface. Sensitivity checks:
+  - `P_APPROACH` 0.3 / 0.5 / 0.7 and `R_APPROACH` 0.2 / 0.3 / 0.4 m: wasted
+    close-ups vs time to detection;
+  - method B with the trigger restricted to looks with red pixels (audio
+    alone cannot trigger);
+  - the strong-miss factor 0.05 vs a wrist-camera count model.
+
+  Read from `n_approaches`, `approach_successes` and `t_failed_approaches_s`
+  in `trials.csv`.
+- **E-22 Phone-surface mix (D-034).** The 0.5 / 0.5 floor / furniture
+  weighting is a choice. Results are reported per surface, so any other mix
+  is a reweighting of `summary_by_surface.csv`, with no re-run.
 
 ---
 

@@ -7,12 +7,20 @@
    (D-015, default since D-028) or, with --car, the Reeds-Shepp car planner.
 3. After the red-pixel threshold, use search-view depth to approach, then
    wrist RGB-D to estimate the grasp and lift 15 cm.
+4. Approach on partial sighting (D-033, both methods, same rule): when the
+   belief (here including the audio updates) puts at least 50 % within
+   0.3 m of one spot, take a wrist-camera close-up of it (one look of the
+   budget); found -> continue with step 3's wrist-camera grasp estimate
+   (no D-018 fresh-audio step: the phone is already in the wrist image);
+   not found -> lower the belief there and search on. --no-approach turns
+   this off (the search before D-033).
 
     python -m wimp.audio_visual_fetch --wait
     python -m wimp.audio_visual_fetch --phone 2.7 0.2 135 --wait
     python -m wimp.audio_visual_fetch --car --radius 0.6 --wait   # car-like base
     python -m wimp.audio_visual_fetch --smoke 0.9 --show-camera --wait   # heavy smoke (D-029)
     python -m wimp.audio_visual_fetch --random-start --seed 3 --wait      # paired random start (D-032.4)
+    python -m wimp.audio_visual_fetch --phone 2.5 -3.0 10 --phone-top 0 --seed 2 --random-start --smoke 0.6 --wait   # floor phone, D-033 close-up
 
 Every look that does not reach the red-pixel threshold updates the belief
 with the count-aware likelihood of its red-pixel count (D-030); audio is not
@@ -93,6 +101,7 @@ from wimp.NBV_Selection import (
     load_or_build_nbv,
 )
 from wimp.phone_placement import PHONE_SIZE
+from wimp.search_approach import make_search_approach
 from wimp.search_loop import DEFAULT_SEARCH_STEPS, run_search
 from wimp.search_voxel_map import SearchVoxelMap
 from wimp.trial_log import TrialRecorder, fail
@@ -171,7 +180,8 @@ def main():
                     help="no effect: skid-steer is the default (D-028); kept so old "
                          "commands still work")
     ap.add_argument("--phone", type=float, nargs=3, metavar=("X", "Y", "YAW_DEG"),
-                    help="override phone pose on the coffee table")
+                    help="phone pose on the coffee table (or on the surface at "
+                         "--phone-top, e.g. --phone-top 0 for the floor)")
     ap.add_argument("--random-phone", action="store_true",
                     help="spawn the phone at a random surface pose")
     ap.add_argument("--surface", choices=("any", "floor", "furniture"), default="any",
@@ -269,6 +279,16 @@ def _run(args, smoke, rec, layout_config):
     record_trial_setup(rec, args, "audio_visual", smoke, blur_config, planner, detection,
                        counts, detector, q_start, start_source, X_phone)
 
+    # D-033: wrist-camera close-ups during the search (the wrist camera, with
+    # the trial's smoke, is built on first use and reused by Phase 2).
+    def make_wrist_camera():
+        return WristRgbdCamera(phone_pose=phone_pose, blur=blur_config, smoke=smoke,
+                               seed=args.seed, layout=layout)
+
+    approach = (None if args.no_approach else
+                make_search_approach(ps, planner, cells, make_wrist_camera, seed=args.seed))
+    rec.set(approach_enabled=approach is not None)
+
     q_arm_stow = ps.arm_stow()
     camera_dir = args.camera_dir or (
         os.path.join(scene.REPO_ROOT, "outputs",
@@ -309,12 +329,15 @@ def _run(args, smoke, rec, layout_config):
         before_step=audio_update,             # method B: audio every step
         camera_dir=camera_dir,
         observer=rec,                         # evaluation only (D-025)
+        approach=approach,                    # D-033 close-ups (None: --no-approach)
     )
     rec.end_search(search, search.belief)
     q_base, found, b = search.q_base, search.found, search.belief
     base_trajs, full_path = search.base_trajs, search.full_path
     belief_history, shown_views = search.belief_history, search.views
-    rec.set_base_motion("search", print_base_motion("search", base_trajs))
+    # The drive of a close-up that found the phone is the approach phase.
+    rec.set_base_motion("search", print_base_motion(
+        "search", base_trajs[:-1] if search.detected_via == "approach" else base_trajs))
     if camera_dir and shown_views:
         make_filmstrip(camera_dir, looks=rec.looks)
     if not found:
@@ -324,113 +347,25 @@ def _run(args, smoke, rec, layout_config):
     # --- Phase 2: RGB-D-directed approach and wrist-camera grasp estimate ---
     print("\n=== Phase 2: RGB-D-directed wrist-camera inspection ===", flush=True)
     t_p2 = time.time()
-
-    search_points_W, _ = detector.red_points_world(q_base, q_arm_stow)
-    rec.phase2(search_red_points=len(search_points_W))
-    if len(search_points_W) < 20:
-        fail("handoff",
-             f"Search-view RGB-D found only {len(search_points_W)} red depth points; "
-             "cannot estimate an approach location.")
-    approach_target = np.median(search_points_W, axis=0)
-    rec.phase2(approach_target=approach_target.tolist())
-    rec.set(approach_target_error_m=float(np.linalg.norm(approach_target - X_phone.translation())))
-    print(
-        f"[P2] Search-view RGB-D: {len(search_points_W)} red depth points; "
-        f"approach location={np.round(approach_target, 3)}",
-        flush=True,
-    )
-
-    approach = find_approach_plan(
-        ps, planner, q_base, approach_target, seed=args.seed
-    )
-    if approach is None:
-        fail("approach", "No reachable base pose found near the depth estimate."
-             + planner_failure(planner))
-    base_trajs.append(approach.base_plan.trajectory)
-    full_path.extend(approach.base_plan.path[1:])
-    # Continue from where the drive actually ends (yaw as executed, so the
-    # next plan starts without a 2 pi jump; K-2).
-    q_base = end_pose(approach.base_plan.trajectory)
-    rec.phase2(approach_base=q_base.tolist())
-
-    # Take one fresh TDOA measurement from the closer, post-approach mic pose.
-    X_WM = ps.gripper_pose(ps.full_q(q_base=q_base, q_arm=q_arm_stow))
-    fresh_tdoa = audio_env.listen(X_WM)
-    fresh_likelihood = audio_cell_likelihood(cells, X_WM, fresh_tdoa)
-    b = apply_audio_likelihood(b, fresh_likelihood)
-    belief_history.append((args.steps, b.copy()))
-    posterior_map, posterior_map_mass = cells[int(np.argmax(b))], float(np.max(b))
-    rec.phase2(fresh_audio=dict(tdoa_s=np.asarray(fresh_tdoa).tolist(),
-                                mic_xyz=X_WM.translation().tolist(),
-                                map_xyz=posterior_map.tolist(), map_mass=posterior_map_mass,
-                                map_error_m=float(np.linalg.norm(
-                                    posterior_map - X_phone.translation()))))
-    print(
-        f"[P2] Fresh audio at mic pose={np.round(X_WM.translation(), 3)}; "
-        f"unconstrained posterior MAP={np.round(posterior_map, 3)} "
-        f"(mass={posterior_map_mass:.3f}); ranking views near depth estimate",
-        flush=True,
-    )
-
-    ranked_views = rank_local_view_targets(cells, b, approach_target)
-    inspection = None
-    selected_view_score = 0.0
-    for rank, (target, score) in enumerate(ranked_views[:3]):
-        print(
-            f"[P2] Trying nearby audio-ranked view {rank + 1}/"
-            f"{min(3, len(ranked_views))}: {np.round(target, 3)} "
-            f"(posterior coverage={score:.3f})",
-            flush=True,
-        )
-        inspection = find_inspection_plan(
-            ps,
-            planner,
-            q_base,
-            target,
-            seed=args.seed + rank,
-            max_base_candidates=1,
-        )
-        if inspection is not None:
-            selected_view_score = score
-            break
-    if inspection is None:
-        print(
-            "[P2] No audio-ranked nearby view was reachable; trying the "
-            "original depth target.",
-            flush=True,
-        )
-        inspection = find_inspection_plan(
-            ps, planner, q_base, approach_target, seed=args.seed
-        )
-    if inspection is None:
-        fail("inspection", "No reachable top-down wrist-camera view found."
-             + planner_failure(planner))
-    print(
-        f"[P2] Selected local view={np.round(inspection.target, 3)} "
-        f"(posterior coverage={selected_view_score:.3f})",
-        flush=True,
-    )
-    base_trajs.append(inspection.base_plan.trajectory)
-    full_path.extend(inspection.base_plan.path[1:])
-    q_base = end_pose(inspection.base_plan.trajectory)  # = inspection.q_base mod 2 pi
-    rec.phase2(inspection_target=inspection.target.tolist(), inspection_base=q_base.tolist(),
-               inspection_view_score=selected_view_score)
-    print(
-        f"[P2] RGB-D-directed inspection target={np.round(inspection.target, 3)} "
-        f"base={np.round(q_base, 3)}",
-        flush=True,
-    )
-
-    wrist_camera = WristRgbdCamera(
-        phone_pose=phone_pose, blur=blur_config, smoke=smoke, seed=args.seed, layout=layout
-    )
-    points_W, _ = wrist_camera.red_points_world(
-        inspection.q_base, inspection.q_arm
-    )
-    rec.phase2(wrist_red_points=len(points_W))
-    if len(points_W) < 20:
-        fail("wrist_camera", f"Wrist RGB-D found only {len(points_W)} red depth points; "
-             "cannot estimate a grasp pose.")
+    if search.detected_via == "approach":
+        # D-033: the close-up already is the wrist-camera inspection (its
+        # drive is the last search trajectory); continue from its red cloud.
+        # No D-018 fresh-audio view ranking: the phone is in the wrist image.
+        inspection, points_W = search.closeup.inspection, search.closeup.red_points
+        rec.phase2(handoff="approach", approach_target=search.closeup.target.tolist(),
+                   inspection_target=inspection.target.tolist(),
+                   inspection_base=q_base.tolist(), wrist_red_points=len(points_W))
+        rec.set(approach_target_error_m=float(np.linalg.norm(
+            search.closeup.target - X_phone.translation())))
+        print(f"[P2] D-033 close-up found the phone: {len(points_W)} wrist red depth points "
+              f"(inspection base={np.round(q_base, 3)})", flush=True)
+    else:
+        inspection, points_W, q_base, b = _handoff_inspection(
+            args, rec, ps, planner, detector, q_base, q_arm_stow, X_phone, audio_env, cells,
+            b, belief_history,
+            lambda: (approach.closeup.wrist_camera if approach is not None
+                     else make_wrist_camera()),
+            base_trajs, full_path)
     X_WO_est = estimate_phone_pose_from_top_surface(
         points_W, PHONE_SIZE[2]
     )
@@ -525,6 +460,7 @@ def _run(args, smoke, rec, layout_config):
     # Base stops at the inspection pose while the arm takes the wrist-camera
     # view, then drives to the parking pose; see wimp/fetch_timeline.py.
     timeline = build_fetch_timeline(
+        search_arm=search.arm_events,          # D-033 close-ups that found nothing
         drive_to_inspection=base_trajs,
         park_drive=park_plan.trajectory,
         q_arm_stow=q_arm_stow,
@@ -570,6 +506,120 @@ def _run(args, smoke, rec, layout_config):
     save_replay(meshcat, args.html)
     if args.wait:
         input("Meshcat is live; press Enter to exit.")
+
+
+def _handoff_inspection(args, rec, ps, planner, detector, q_base, q_arm_stow, X_phone,
+                        audio_env, cells, b, belief_history, get_wrist_camera,
+                        base_trajs, full_path):
+    """D-017 / D-018 handoff after a search-threshold detection: red pixels
+    with depth at the detection view -> approach with the arm stowed -> one
+    fresh audio measurement ranks nearby wrist-camera views -> wrist red
+    cloud. Appends the drives to base_trajs. Returns (inspection plan, wrist
+    red points, base pose at the inspection, belief)."""
+    search_points_W, _ = detector.red_points_world(q_base, q_arm_stow)
+    rec.phase2(search_red_points=len(search_points_W))
+    if len(search_points_W) < 20:
+        fail("handoff",
+             f"Search-view RGB-D found only {len(search_points_W)} red depth points; "
+             "cannot estimate an approach location.")
+    approach_target = np.median(search_points_W, axis=0)
+    rec.phase2(handoff="search_threshold", approach_target=approach_target.tolist())
+    rec.set(approach_target_error_m=float(np.linalg.norm(approach_target - X_phone.translation())))
+    print(
+        f"[P2] Search-view RGB-D: {len(search_points_W)} red depth points; "
+        f"approach location={np.round(approach_target, 3)}",
+        flush=True,
+    )
+
+    approach_plan = find_approach_plan(
+        ps, planner, q_base, approach_target, seed=args.seed
+    )
+    if approach_plan is None:
+        fail("approach", "No reachable base pose found near the depth estimate."
+             + planner_failure(planner))
+    base_trajs.append(approach_plan.base_plan.trajectory)
+    full_path.extend(approach_plan.base_plan.path[1:])
+    # Continue from where the drive actually ends (yaw as executed, so the
+    # next plan starts without a 2 pi jump; K-2).
+    q_base = end_pose(approach_plan.base_plan.trajectory)
+    rec.phase2(approach_base=q_base.tolist())
+
+    # Take one fresh TDOA measurement from the closer, post-approach mic pose.
+    X_WM = ps.gripper_pose(ps.full_q(q_base=q_base, q_arm=q_arm_stow))
+    fresh_tdoa = audio_env.listen(X_WM)
+    fresh_likelihood = audio_cell_likelihood(cells, X_WM, fresh_tdoa)
+    b = apply_audio_likelihood(b, fresh_likelihood)
+    belief_history.append((args.steps, b.copy()))
+    posterior_map, posterior_map_mass = cells[int(np.argmax(b))], float(np.max(b))
+    rec.phase2(fresh_audio=dict(tdoa_s=np.asarray(fresh_tdoa).tolist(),
+                                mic_xyz=X_WM.translation().tolist(),
+                                map_xyz=posterior_map.tolist(), map_mass=posterior_map_mass,
+                                map_error_m=float(np.linalg.norm(
+                                    posterior_map - X_phone.translation()))))
+    print(
+        f"[P2] Fresh audio at mic pose={np.round(X_WM.translation(), 3)}; "
+        f"unconstrained posterior MAP={np.round(posterior_map, 3)} "
+        f"(mass={posterior_map_mass:.3f}); ranking views near depth estimate",
+        flush=True,
+    )
+
+    ranked_views = rank_local_view_targets(cells, b, approach_target)
+    inspection = None
+    selected_view_score = 0.0
+    for rank, (target, score) in enumerate(ranked_views[:3]):
+        print(
+            f"[P2] Trying nearby audio-ranked view {rank + 1}/"
+            f"{min(3, len(ranked_views))}: {np.round(target, 3)} "
+            f"(posterior coverage={score:.3f})",
+            flush=True,
+        )
+        inspection = find_inspection_plan(
+            ps,
+            planner,
+            q_base,
+            target,
+            seed=args.seed + rank,
+            max_base_candidates=1,
+        )
+        if inspection is not None:
+            selected_view_score = score
+            break
+    if inspection is None:
+        print(
+            "[P2] No audio-ranked nearby view was reachable; trying the "
+            "original depth target.",
+            flush=True,
+        )
+        inspection = find_inspection_plan(
+            ps, planner, q_base, approach_target, seed=args.seed
+        )
+    if inspection is None:
+        fail("inspection", "No reachable top-down wrist-camera view found."
+             + planner_failure(planner))
+    print(
+        f"[P2] Selected local view={np.round(inspection.target, 3)} "
+        f"(posterior coverage={selected_view_score:.3f})",
+        flush=True,
+    )
+    base_trajs.append(inspection.base_plan.trajectory)
+    full_path.extend(inspection.base_plan.path[1:])
+    q_base = end_pose(inspection.base_plan.trajectory)  # = inspection.q_base mod 2 pi
+    rec.phase2(inspection_target=inspection.target.tolist(), inspection_base=q_base.tolist(),
+               inspection_view_score=selected_view_score)
+    print(
+        f"[P2] RGB-D-directed inspection target={np.round(inspection.target, 3)} "
+        f"base={np.round(q_base, 3)}",
+        flush=True,
+    )
+
+    points_W, _ = get_wrist_camera().red_points_world(
+        inspection.q_base, inspection.q_arm
+    )
+    rec.phase2(wrist_red_points=len(points_W))
+    if len(points_W) < 20:
+        fail("wrist_camera", f"Wrist RGB-D found only {len(points_W)} red depth points; "
+             "cannot estimate a grasp pose.")
+    return inspection, points_W, q_base, b
 
 
 if __name__ == "__main__":
