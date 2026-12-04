@@ -102,8 +102,11 @@ the fact and need their authors to confirm.
   built from the search camera's depth at every viewpoint in both pipelines;
   gives viewpoint selection its occlusion and the belief update its observed
   visibility, D-023) on top of `voxel_map_*.py` (voxel map core; base and arm
-  planning do not use it). `visual_fetch.py` (method A), `audio_visual_fetch.py`
-  (method B), `audio_fetch.py` (audio-only demo). `adding_noise/`
+  planning do not use it). `search_loop.py` (the Phase 1 search loop both
+  methods share, D-031; prints a `SEARCH_STATS {json}` line),
+  `visual_fetch.py` (method A), `audio_visual_fetch.py`
+  (method B; same loop plus an audio update per step), `audio_fetch.py`
+  (audio-only demo). `adding_noise/`
   (`smoke.py` D-029 haze, `blur.py` E-9 blur proxy, `run_trials.py`
   experiment runner; each run prints
   a `TRIAL_METRICS {json}` line). Replays and outputs go to `outputs/`

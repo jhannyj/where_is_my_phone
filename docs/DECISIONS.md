@@ -471,7 +471,8 @@ grid gets too slow for larger rooms.
 ## D-020 Viewpoint selection: greedy detection probability per unit time ✅ (resolves OPEN-3)
 
 **Author (git):** akuay, crystalmelon. **Code:** `wimp/NBV_Selection.py`,
-`wimp/visual_fetch.py`, `wimp/audio_visual_fetch.py`.
+`wimp/search_loop.py` (since D-031; before, the loop lived in
+`wimp/visual_fetch.py` and `wimp/audio_visual_fetch.py`).
 
 | Option | Pros | Cons |
 |---|---|---|
@@ -485,9 +486,13 @@ grid with 8 headings. `P[v, c]` = in camera frustum (90° × 60°,
 falloff is now measured per blur condition; clear air 0.95 up to 1.57 m, 0
 at 3.06 m.)* Pick
 `argmax (P @ b) / (travel_time + 1 s)`; already-visited views are banned.
-Audio-visual additionally splits the room into 2 × 2 sectors and searches the
+~~Audio-visual additionally splits the room into 2 × 2 sectors and searches the
 sector with the most belief mass first ("grid-first"), switching once a
-sector is cleared.
+sector is cleared.~~ *Superseded by D-031 (2026-12-04):* both methods run the
+same loop (`wimp/search_loop.run_search`), plain greedy over every
+non-banned view of the whole room; no sectors, no per-sector step cap (the
+vision-only pipeline had 2 × 2 sectors, nearest first, at most 7 looks
+each). Method B differs only by its audio update before each step.
 
 **Which views are banned (rule revised 2026-12-03, shared by both methods,
 `ViewBans` in `wimp/NBV_Selection.py`).** A candidate view is removed from
@@ -501,7 +506,10 @@ selection when
    robot tried twice to reach it (the view was within one move, 1.8 m) and
    ended somewhere else both times (e.g. `step_toward` side-stepped an
    obstacle). Moving toward a view farther than one move does not count as
-   a failed try.
+   a failed try. *Since D-031* a failed plan does not use a search step: the
+   view is banned and the next-best view is tried in the same step (at
+   most `MAX_PLAN_RETRIES_PER_STEP` = 10 failed plans per step; counted as
+   `failed_plans` / `capped_steps` in the `SEARCH_STATS` line).
 
 Before, a view was banned whenever the robot stopped within 0.3 m of it at
 *any* heading (both methods), and vision-only also banned a view after it
@@ -638,7 +646,10 @@ resolution makes thin furniture look see-through.
   (frustum × range falloff × MAX_DETECT × SMOKE at the pose actually
   reached) × [the rendered depth reached c]` (same D-024 model as planning). "Reached" means `c` projects
   into the rendered image and the depth at its pixel is at least the cell's
-  depth minus `OBSERVED_DEPTH_TOL`. Then `b ← b (1 − p_seen)`, normalised.
+  depth minus `OBSERVED_DEPTH_TOL`. *Since D-031:* at **any** pixel of the
+  3 × 3 window around its projection (`OBSERVED_WINDOW_PX`), so a single
+  smoke dropout no longer makes a cell "not looked at"; the D-030 count
+  update uses the same test. Then `b ← b (1 − p_seen)`, normalised.
   A cell hidden behind furniture gets `p_seen = 0`, so a miss never lowers
   its belief (unit-tested).
 - **Method B** keeps its audio update unchanged (TDOA likelihood at the
@@ -664,8 +675,9 @@ The first five are named constants at the top of
 | `SEARCH_VOXEL_SIZE` | 0.10 m | Same spacing as the belief cells (D-019); 0.2–0.4 s per map update | 0.05 m (thin furniture more exact, ~2× slower rays, 8× memory); 0.20 m (faster, furniture edges inflated) |
 | `RAY_TARGET_LIFT` | rays aim one voxel (0.1 m) above the cell | The cell's own support (floor, table top) is occupied in the map, so a ray ending at the cell would always be blocked | stop the ray one voxel early; ignore the target's own voxel |
 | `OBSERVED_DEPTH_TOL` | 0.10 m | Depth change across one pixel on a floor seen at a grazing angle (~8 cm at 4 m) plus the 1.5 cm phone | range-dependent tolerance; require a fraction of the phone footprint's pixels to be reached |
+| `OBSERVED_WINDOW_PX` (D-031) | 3: a cell is reached if any pixel of the 3 × 3 window around its projection reached it | Smoke drops each depth return independently (D-029); all 9 must drop out to lose the cell (smoke 0.9, 1.5 m: 26 % → 93 % of cells reached) | 5 × 5 (more robust, 2 px of edge leakage); 1 (D-023's single pixel) |
 | `SEARCH_MIN_HITS` | 1 return makes a voxel occupied | Rendered depth is noise-free and most voxels are seen once or twice per search; with 2, furniture seen once would look see-through | 2 (VoxelMap's default, robust to blur outliers) |
-| Self-masking | drop depth points inside the robot's collision geometry (mesh links → convex-hull box, conservative) | Without it the robot's own arm occludes part of every view | crop a fixed image region; render a robot-free depth image |
+| Self-masking | drop depth points inside the robot's collision geometry (mesh links → convex-hull box, conservative) | Without it the robot's own arm occludes part of every view | crop a fixed image region; render a robot-free depth image. *D-031:* the cameras no longer render the WSG gripper and the wrist-camera box at all (near-clip fix, K-5); arm and base are still rendered and self-masked |
 | Beyond-range pixels (`inf`) | not carved as free; count as "reached" | No return means no evidence of free space; the planning model's range is the same 5 m | carve free space up to the 5 m range |
 
 **Measured (2026-12-03, phone at (2.85, −0.3), yaw 20°, default steps,
@@ -781,7 +793,14 @@ the planner loads), `data/calibration/detection_range.png` (plot). Tests:
   against the rendered depth, so furniture or the robot's own gripper in
   front of the phone rejects the pose). 1,657 poses were accepted (812
   floor, 845 furniture). The rest are impossible (a floor phone closer than
-  about 1.25 m is below the image) or occluded; the JSON counts them. Each
+  about 1.25 m is below the image) or occluded; the JSON counts them.
+  *Re-run 2026-12-04 (D-031, near-clip fix K-5):* 1,699 poses (844 floor,
+  855 furniture). The 42 new ones (all 32 floor poses at 1.5 m, 10
+  furniture poses at 0.75 m) had been rejected as "occluded" by the WSG
+  finger back faces that the depth image showed at 0.10–0.14 m in front of
+  the camera. Hit-rate bins beyond 1.5 m are identical, at 1.5 m +0.002 to
+  +0.02; the range fits changed by at most 0.01 m (smoke 0.6: 0.93 / 1.83 m,
+  smoke 0.9: 0.88 / 1.61 m); the numbers below are the original ones. Each
   pose is rendered once, every run_trials blur condition (clear;
   colour / depth / both × σ 0.5 / 1 / 1.5, kernel 5) is applied to that
   image exactly as the detector does, and the red pixels are counted. 200
@@ -908,7 +927,8 @@ principled sensor model for the report (E-17).
 75.2° wide (intrinsics: 320 px, 60° vertical), the planning frustum 90°.
 Sweeping a broadside phone at 1.5 m across the image, the count halves at
 38.75° bearing and the last red pixel is at 40.5°: 77.5° in total, i.e.
-75.2° plus the phone's own half-width. Cells between about 38° and 45°
+75.2° plus the phone's own half-width. (D-031 re-calibration, gripper not
+rendered: 39.0° and 40.75°, 78.0° in total.) Cells between about 38° and 45°
 off-axis are therefore scored as visible but never reached by the image.
 
 **Depth blur and the voxel map (the D-023 worry): measured, not changed.**
@@ -926,7 +946,11 @@ open in the clear map).
 | σ 1.5 | 3,959 | 2,289 | 25,890 (36 %) | −0.26 | 1,698 / 229 |
 
 Where they come from: the stowed arm and gripper fill about 6 % of every
-search image (4,700 of 76,800 pixels) at 0.3–0.6 m. Blur mixes their depth
+search image (4,700 of 76,800 pixels) at 0.3–0.6 m. *(D-031 correction:
+these 4,720 px are the WSG finger back faces seen through the near clip,
+at 0.10–0.14 m, which the colour image never showed; K-5. The cameras no
+longer render the gripper, so this source is gone. Not re-measured; E-9 is
+a side experiment.)* Blur mixes their depth
 with the background metres behind, which puts points in mid-air in front of
 the robot. Those points are outside the robot's collision geometry, so
 D-023's self-mask keeps them, and with `SEARCH_MIN_HITS` = 1 each one makes a
@@ -1249,7 +1273,8 @@ For a look with n red pixels, cell c gets the likelihood
 
 then b ← b · L, normalised. `p_count`: n = round(X), ln X ~ Normal(ln(k ·
 d^−α), σ²) (3 parameters per sensor condition, maximum likelihood over all
-calibration samples). `p_false`: no phone in view gives n = 0 with
+calibration samples; *since D-031 a hurdle: P(n = 0 | d) logistic, this
+log-normal for n ≥ 1*). `p_false`: no phone in view gives n = 0 with
 probability 1 − ε, else n uniform on 1..100. The per-run threshold does not
 enter: the observation n already implies n < T. With n = 0 a well-observed
 near cell is multiplied by 0.05 relative to unseen cells, the same factor as
@@ -1260,14 +1285,15 @@ Provisional choices (**need team confirmation**):
 | Choice | Picked | Alternatives |
 |---|---|---|
 | Count spread | **log-normal** on the count, rounded (`count_model_form` in the JSON) | negative binomial; Poisson (far too narrow: the scatter comes from viewing angle and surface, not shot noise) |
-| Count-vs-distance form | **k · d^−α**, as decided | hurdle / zero-inflated: + logistic P(n = 0 \| d) (+2 numbers per level, fixes the haze misfit below); physics form μ_clear(d) · F(e^−βd) with one shared F; lookup table (rejected by the decision) |
+| Count-vs-distance form | **k · d^−α**, as decided; *since D-031 with a hurdle:* P(n = 0 \| d) logistic (2 more numbers per level), k · d^−α log-normal for n ≥ 1 | physics form μ_clear(d) · F(e^−βd) with one shared F; lookup table (rejected by the decision) |
 | False-red rate ε | **0.01** (`FALSE_RED_RATE`): 0 red pixels in 200 phone-hidden calibration views (rule of three: ≤ 1.5 %), rounded down | 0.001 (more trust in partial sightings); per-layout background check (D-027) |
 | False-red counts | **uniform on 1..100** (`FALSE_RED_MAX_COUNT`) | geometric (small counts likelier) |
 | Floor (model mismatch) | **0.05 = 1 − MAX_DETECT**, so n = 0 reproduces the old miss factor | none (a cell could be ruled out by one look); larger floor |
-| "Observed" | D-023's single-pixel reached test, NaN dropouts = not observed | any valid pixel in a small window reaches the cell (see Worries) |
+| "Observed" | D-023's reached test; *since D-031* any pixel of a 3 × 3 window (`OBSERVED_WINDOW_PX`); NaN dropouts never count | single pixel (before D-031); 5 × 5 |
 
-**Fit per sensor condition** (k in px, d in m; `neg_log_lik_per_sample`
-in the JSON):
+**Fit per sensor condition, D-030's single log-normal** (k in px, d in m;
+`neg_log_lik_per_sample` in the JSON; *superseded by the D-031 hurdle fit,
+whose numbers are under D-031*):
 
 | Condition | k | α | σ | Median count, measured → model (1 / 1.5 / 2 / 3 m) | P(n = 0), measured → model, worst bin |
 |---|---|---|---|---|---|
@@ -1287,7 +1313,8 @@ and at 4.5–5 m in smoke 0.3 by ×0.06–0.10 instead of ×0.26–0.85), and
 slightly over-cautious near the edge of the range (smoke 0.9 at 1.5 m: ×0.17
 instead of ×0.05). The strict xfail
 `test_count_models_fit_every_smoke_level_closely` documents this. If it
-matters, the hurdle form above is the smallest fix.
+matters, the hurdle form above is the smallest fix. *Fixed by D-031: the
+hurdle form is now the default; the test passes (xfail removed).*
 
 **Before / after** (phone at (2.85, −0.3), yaw 20°; seeds 0–4; default steps
 (30 vision-only, 15 audio-visual); 5 runs in parallel in Docker; before =
@@ -1338,12 +1365,13 @@ What happened:
   about 0.1 m, and the D-017 handoff puts the approach target at
   (3.12, −0.07, 0.80) instead of on the table → "no reachable wrist-camera
   view". With the phone elsewhere those pixels are not red. Pre-existing
-  (D-016/D-017), only exposed because the new belief chooses that pose. Not
-  fixed here; a simple guard is to drop red pixels whose depth is within
-  the robot's own body (e.g. < 0.2 m) in both the count and the handoff.
+  (D-016/D-017), only exposed because the new belief chooses that pose.
+  *Fixed at the cause in D-031 (K-5): the depth came from the WSG finger
+  back faces; the cameras no longer render the gripper.*
 - *Audio-visual clear air seed 3* failed in search: 8 of its 15 steps went to
   candidate views the planner could not reach (each failed plan uses a step
-  and bans the view). Pre-existing behaviour, new path.
+  and bans the view). Pre-existing behaviour, new path. *D-031: failed
+  plans no longer use steps.*
 - *Audio-visual smoke 0.6 seed 3* ran out of its 15 steps with partial
   sightings of 32, 76, 43, 79 px against a threshold of 85 on its last four
   looks.
@@ -1359,7 +1387,8 @@ not committed.
   dropped out, the phone's cell is treated as unseen and loses belief
   against reached cells at the same distance. Option: count a cell as
   reached if any valid pixel in a small window (e.g. 5 × 5) reaches it
-  (dropouts are independent, so P(all 25 dropped) is tiny).
+  (dropouts are independent, so P(all 25 dropped) is tiny). *Done in
+  D-031 with a 3 × 3 window.*
 - *D-017 handoff under smoke:* it needs ≥ 20 red pixels **with depth**. At
   smoke 0.9, t(1.25 m) = 0.32, so a detection at the edge of the range keeps
   about a third of its red pixels' depth. Not hit in the batch (the fewest
@@ -1367,6 +1396,210 @@ not committed.
 - The clear-air "rule out to 5 m" relies on the D-023 occlusion test being
   right; a phone hidden behind something the map does not know about is
   ruled out just as fast.
+
+## D-031 Fair search loop and cleanup before data collection ✅ (decided and implemented 2026-12-04)
+
+Decided by Jhanny after agent 4b's batch:
+
+1. **Same search loop for both methods: plain greedy D-020 over the whole
+   room.** Before, vision-only split the room into 4 quarters with at most
+   7 looks each and no revisits (`MAX_STEPS_PER_GRID`), while audio-visual
+   ordered quarters by belief mass. Neither rule was in D-020, and the
+   vision-only cap caused all 6 of its smoke failures. With one loop, the
+   methods differ only in whether audio updates the belief. Rejected:
+   both use quarters ordered by belief (keeps the teammates' design, but
+   adds a rule unrelated to audio); keep different and document (mixes
+   audio with search rules).
+2. **Failed plans don't use search steps.** If the base cannot plan to the
+   chosen view, ban it and pick the next one without counting a step
+   (retries per step capped, and logged). "Viewpoints visited" then counts
+   actual looks. Rejected: pre-checking reachability for all views (costly;
+   depends on where the robot is); keep as is.
+3. **Count model gets a zero-count term (D-030).** Add a fitted
+   P(0 red pixels | distance) per smoke level (logistic, 2 numbers), since
+   the log-normal alone makes blank looks in smoke almost uninformative.
+   Rejected: leave it cautious.
+4. **"Looked at" uses a small pixel window (D-023).** A cell counts as
+   observed if any pixel in a small window around its projection reached
+   it, so a dropped-out pixel doesn't move belief off the phone's cell.
+   Rejected: single pixel.
+5. **Bug fix (no choice):** near-clip artefact. From some poses the depth
+   image holds geometry ~0.1 m from the camera that the colour image does
+   not draw; red pixels get that depth and the handoff aims at the wrong
+   spot.
+
+**Implementation (2026-12-04).**
+
+1. **One loop.** `wimp/search_loop.py` (new): `run_search()` is Phase 1 of
+   both pipelines: per step, `select_next_viewpoint` over the whole room
+   (D-020 score, `ViewBans`, D-023 voxel map), `step_toward` (moved here),
+   one look, map update, then stop on detection or the D-030 count update,
+   then the D-020 bans. `visual_fetch.py` and `audio_visual_fetch.py` each
+   call it once; the only difference is `before_step`: method B passes its
+   audio update (one TDOA measurement multiplied into the belief at the
+   start of every step), method A passes nothing, and `search_loop.py`
+   imports no audio code. Removed: `assign_room_grids`,
+   `MAX_STEPS_PER_GRID`, the nearest-quarter / belief-ordered quarter logic
+   and its "Grid" log lines. Both scripts now default to `--steps 30`
+   (`DEFAULT_SEARCH_STEPS`; audio-visual was 15; `run_trials` already
+   passed 30 to both). Each run prints `SEARCH_STATS {json}` after the
+   search: `looks` (= `viewpoints_visited`), `failed_plans`,
+   `capped_steps`, `partial_sightings`, `steps_limit`, `detected`,
+   `stop_reason` (`detected` / `step limit` / `no view left`).
+2. **Failed plans.** If `step_toward` finds no motion toward the chosen
+   view, the view is banned (D-020, unreachable), a log line `Step NN
+   (plan) : no base motion toward view ...` is printed, and the next-best
+   view is tried in the same step. After `MAX_PLAN_RETRIES_PER_STEP` = 10
+   failed plans in one step, the step ends without a look (a "capped
+   step", logged and counted; it does use a step, so a run of unreachable
+   views cannot stall the search forever).
+3. **Hurdle count model.** `CountModel` (`wimp/NBV_Selection.py`) takes
+   two more numbers per condition, `zero_logit` {a, b}:
+   P(n = 0 | d) = 1 / (1 + e^−(a + b d)); for n ≥ 1 the D-030 log-normal,
+   renormalised to X ≥ 0.5: P(n | d) = (1 − P(0 | d)) · LN(n | d) /
+   P(X ≥ 0.5 | d). The likelihood factorises, so `calibrate_detection`
+   fits the logistic by maximum likelihood on all samples (L-BFGS-B,
+   0 ≤ b ≤ 40 / m, |a| ≤ 300) and the log-normal on the samples with
+   n ≥ 1 (truncated). D-030's single log-normal fit is kept in the JSON
+   (`lognormal_only`) and drawn dashed in `count_model.png`.
+   `--refit-only` refits from the saved CSV. A JSON without `zero_logit`
+   still loads as the plain D-030 model.
+4. **Window.** `cells_reached_by_depth(..., window=OBSERVED_WINDOW_PX)`:
+   a cell is observed if its projection is in the image and any pixel of
+   the 3 × 3 window around it reached it; NaN (dropout), 0 and
+   out-of-image pixels never count. Used by both the D-023 miss model and
+   the D-030 count update (`observed_cells`).
+5. **Near-clip bug:** root cause and fix under K-5 (the WSG fingers' back
+   faces, seen through the near clipping plane, in depth but not colour).
+   Fixed at the cause (the cameras no longer render the gripper); a 0.2 m
+   minimum red-pixel depth (`MIN_RED_DEPTH`) is an extra safety net that
+   never fired afterwards.
+6. **Dependents re-run.** Full calibration (`python -m
+   wimp.calibrate_detection`, 1,699 samples, D-024 note), then the hurdle
+   refit; `outputs/nbv_cache.npz` rebuilt (its key covers
+   `NBV_Selection.py` and `planning_scene.py`).
+
+**Bugs found and fixed on the way:** K-7 (collision checker abort for ~1 %
+of phone poses, crashed one batch run) and K-8 (search stuck next to a wall
+because `step_toward`'s RRT fallback had 80 iterations; three batch runs).
+
+**Provisional values (need team confirmation):**
+
+| Value | Now | Why | Alternatives |
+|---|---|---|---|
+| `DEFAULT_SEARCH_STEPS` | 30 looks, both methods | `run_trials` already used 30 for both; nothing broke | 40–60 (vision-only under smoke still runs out, see the batch) |
+| `MAX_PLAN_RETRIES_PER_STEP` | 10 | Bounds planning time when many views in a row are unreachable (a failing `step_toward` costs about 1 s) | 5; no cap (try until a view is reachable or none is left) |
+| `OBSERVED_WINDOW_PX` | 3 × 3 | All 9 depth returns must drop out to lose a cell (smoke 0.9 at 1.5 m: 26 % → 93 % of cells reached); edge leakage ≤ 1 px (1–2.5 cm at 1–2.5 m) | 5 × 5; 1 (D-023) |
+| Hurdle slope bound `ZERO_SLOPE_MAX` | 40 / m (10–90 % transition in 0.11 m) | At smoke 0.6 / 0.9 the measured zero fraction jumps from 0 to 1 within one 0.25 m grid step, so the unbounded MLE slope is infinite; both sit on the bound | Firth / weak-prior logistic; finer calibration distances near the edge |
+| Hurdle slope sign | b ≥ 0 | A phone never shows up more often from farther away | free sign |
+| `ZERO_INTERCEPT_MAX` | 300 | Clear air and blur had no zero count: the fit runs to the bound, P(0) ≈ 0 everywhere | — |
+| `MIN_RED_DEPTH` (safety net) | 0.2 m | The phone is never closer than ~0.45 m to the search camera or ~0.4 m to the wrist camera | none (the cause is fixed) |
+| `FALLBACK_RRT_ITERATIONS` (K-8) | 500 | Implementation budget, like K-3's | 80 (stuck), 5000 (up to 40 s per failing view) |
+
+**Hurdle fit** (final calibration, 1,699 samples; k in px, d in m; d50 =
+distance where P(0) = 0.5; NLL per sample, hurdle (D-030 log-normal only);
+worst |P(0) − measured zero fraction| over the 14 calibration distances;
+worst |ln(median ratio)| where the median is 5–300 px; JSON
+`count_model.fit`):
+
+| Condition | k | α | σ | a | b | d50 | NLL / sample | worst P(0) error | worst median ratio |
+|---|---|---|---|---|---|---|---|---|---|
+| clear (and depth blur) | 409.6 | 2.46 | 0.30 | −300 | 0 | — (no zeros) | 4.058 (4.058) | 0 (0) | × 1.17 (× 1.17) |
+| smoke 0.3 | 469.7 | 3.49 | 0.40 | −20.75 | 4.40 | 4.71 | 3.566 (3.844) | 0.07 at 4.5 m (0.78 at 5 m) | × 1.43 (× 1.35) |
+| smoke 0.6 | 181.4 | 3.40 | 0.45 | −99.70 | 40 (bound) | 2.49 | 2.059 (2.713) | 0.00 (0.57 at 2.75 m) | × 1.36 (× 4.5) |
+| smoke 0.9 | 98.6 | 3.79 | 0.52 | −69.59 | 40 (bound) | 1.74 | 0.993 (1.304) | 0.00 (0.28 at 2 m) | × 1.46 (× 26 at 0.75 m) |
+
+(Values in brackets: D-030's single log-normal refitted to the same
+samples.)
+
+Colour blur σ 1 / 1.5 (E-9): d50 5.90 / 5.69 m, worst P(0) error 0.03 /
+0.04. Every smoke level is now within 0.2 of the measured zero fraction
+and within a factor 2 of the median (`test_count_models_fit_every_smoke_level_closely`
+passes; strict xfail removed). What a blank look (n = 0) now does to an
+observed cell, relative to unseen cells (×0.05 = ruled out as far as the
+floor allows; ×1 = no information):
+
+| Distance | 1–1.5 m | 1.75 m | 2 m | 2.5 m | 2.75–3 m | 4 m | 4.5 m | 5 m |
+|---|---|---|---|---|---|---|---|---|
+| clear | 0.05 | 0.05 | 0.05 | 0.05 | 0.05 | 0.05 | 0.05 | 0.05 |
+| smoke 0.3 | 0.05 | 0.05 | 0.05 | 0.05 | 0.05 | 0.09 | 0.32 | 0.80 |
+| smoke 0.6 | 0.05 | 0.05 | 0.05 | 0.60 | 1.0 | 1.0 | 1.0 | 1.0 |
+| smoke 0.9 | 0.05 | 0.63 | 1.0 | 1.0 | 1.0 | 1.0 | 1.0 | 1.0 |
+
+Before (D-030 single log-normal), smoke 0.6 lowered cells at 2.75–3 m by
+×0.48–0.66 although the phone there always gives 0 px, and smoke 0.9 at
+1.5 m by only ×0.17.
+
+**Batch** (phone at (2.85, −0.3), yaw 20°; seeds 0–4; `--steps 30` for
+both methods (the new default); 5 runs in parallel in one Docker
+container; before = agent 4b's "after" batch at `2c4cf46` (vision-only 30,
+audio-visual 15 steps); time-to-grasp = mean over successes; views =
+looks; partial = looks with 0 < n < T):
+
+| | Before, smoke 0 | D-031, smoke 0 | Before, 0.6 | D-031, 0.6 | Before, 0.9 | D-031, 0.9 |
+|---|---|---|---|---|---|---|
+| **Vision-only**: detected / success | 5 / 5, 5 / 5 | 5 / 5, 5 / 5 | 2 / 5, 2 / 5 | **3 / 5, 3 / 5** | 2 / 5, 1 / 5 | **4 / 5, 4 / 5** |
+| mean time-to-grasp | 72.8 s | 85.6 s | 103.0 s | 120.3 s | 73.2 s | 80.3 s |
+| views (seeds 0–4) | 12 × 5 | 18.0 (21, 13, 21, 21, 14) | 29.2 | 28.6 (30, 30, 30, 26, 27) | 24.6 | 21.4 (30, 13, 23, 14, 27) |
+| failed plans / capped steps | — | 0 / 0 | — | 0 / 0 | — | 0 / 0 |
+| partial sightings (runs) | 0 | 22 (4) | 18 (4) | 11 (5) | 4 (2) | 18 (5) |
+| **Audio-visual**: detected / success | 4 / 5, 4 / 5 | **5 / 5, 5 / 5** | 4 / 5, 3 / 5 | **5 / 5, 5 / 5** | 5 / 5, 4 / 5 | **5 / 5, 5 / 5** |
+| mean time-to-grasp | 59.1 s | 61.8 s | 53.4 s | 64.5 s | 57.4 s | 61.6 s |
+| views | 6.6 | 6.0 (6, 5, 4, 9, 6) | 8.4 | 7.2 (5, 5, 5, 11, 10) | 7.2 | 7.6 (7, 7, 5, 9, 10) |
+| failed plans / capped steps | (8 steps lost in seed 3) | 1 / 0 (seed 3) | — | 0 / 0 | — | 0 / 0 |
+| partial sightings (runs) | 6 (1) | 1 (1) | 7 (3) | 5 (2) | 0 | 7 (3) |
+
+Wall time per run 9–103 s (no timeouts). Every detection (27 runs) handed
+off within 7 cm of the true phone (27–670 red depth points); the
+`MIN_RED_DEPTH` safety net never fired. Four detections were made from
+(3.5, 0), next to agent 4b's near-clip pose (3.5, 0, π), with 518–670 red
+depth points; all four grasped.
+
+What happened:
+- *All 3 remaining failures are vision-only runs that ran out of their 30
+  steps* (smoke 0.6 seeds 0 and 2, smoke 0.9 seed 0). These seeds have the
+  highest thresholds (88, 87, 88 px), which at smoke 0.6 / 0.9 need the
+  camera within about 1.1 / 1.0 m of the phone. Each was closing in: seed 0
+  (0.6) saw 71 px on its last look; seed 2 (0.6) saw 26 and 23 px on looks
+  28–29 (belief on the observed cells 0.09 → 0.99) and then drove to an
+  intermediate pose that did not face the phone; seed 0 (0.9) saw 34 and
+  52 px on its last two looks. No bug: a step-limit question (team
+  decision, below).
+- *Vision-only clear air is slower than before* (18 instead of 12 looks,
+  85.6 vs 72.8 s). Both paths scan around the start (8–9 looks) and then
+  drive east. The old one (quarter by quarter) arrived south of the table
+  at (2.5, −2) and saw 112 px at once; the whole-room greedy one arrives
+  north of it at (2, 1.5), where the phone gives 21–80 px, so the
+  high-threshold seeds 0, 2, 3 (88, 87, 85 px) need 7 partial sightings
+  before 91 px from (3, 1.5). The vision-only search is deterministic apart
+  from the threshold and the smoke dropouts, so the clear-air seeds share
+  one path: this is one path, not five.
+- *Audio-visual: 15/15.* With the same 30 steps, seed 3 of clear air (lost
+  8 of its 15 steps to unreachable views before) now has 1 failed plan and
+  detects on look 9.
+- *Before this batch* the same code without the K-7 / K-8 fixes gave
+  vision-only clear-air seed 1 a crash after detection (K-7) and
+  vision-only smoke 0.6 seeds 0, 3, 4 stuck by the north wall (101, 78, 133
+  failed plans; 9, 7, 13 capped steps; K-8). All other runs were identical
+  to the final batch.
+Five seeds at one phone pose: this checks the mechanisms, not the method
+comparison. Logs: the agent's scratchpad (`agent4c/batch/`, pre-fix run in
+`agent4c/batch_prefix/`), not committed.
+
+**Needs a team decision (not changed):**
+- *Step limit for vision-only under smoke.* Options: (a) keep 30 for both
+  (fair, and the failures are part of the result: vision-only needs more
+  looks in smoke); (b) raise the limit for both (e.g. 40–60), so the
+  comparison is about time-to-grasp rather than step-limited failures;
+  (c) the D-024 option (a) "approach on any red": after a partial
+  sighting, go to a view within ~1 m of the red pixels (a rule outside
+  D-020). Suggested: (b) for data collection, reported with (a)'s numbers
+  as the step-limited success rate (E-20).
+- *Look at the pose actually reached.* A step that cannot reach its view
+  in one move (≤ 1.8 m) looks from the intermediate pose, facing the
+  driving direction (D-020 as implemented). Seed 2 (0.6) spent its last
+  look that way. Options: keep; or turn to the chosen view's heading before
+  looking when the move stops short.
 
 ## Planned experiments (to revisit once real challenges show up)
 
@@ -1377,7 +1610,10 @@ an experiment, we should test alternatives when we hit real problems:
 since D-029, 2026-12-04, its default is the main smoke-level comparison and E-9 is `--experiment blur`);
 no results are committed yet. All others are not started; E-5 waits on
 OPEN-1. Each run prints one `TRIAL_METRICS` line with `success`,
-`time_to_grasp_s`, `viewpoints_visited`, `phone_detected`. Of the proposal's
+`time_to_grasp_s`, `viewpoints_visited`, `phone_detected` (since D-031,
+`viewpoints_visited` counts actual looks), and one `SEARCH_STATS` line with
+`looks`, `failed_plans`, `capped_steps`, `partial_sightings`, `steps_limit`,
+`detected`, `stop_reason` (not yet collected by `run_trials`). Of the proposal's
 metrics, **"fraction of room explored before detection" is not logged**, and
 "lift without collision" is not checked separately (success = lifted ≥ 10 cm
 and phone within 3 cm of the pads).
@@ -1477,6 +1713,12 @@ and phone within 3 cm of the pads).
   room only and run the randomized layouts without re-calibrating, to check
   that a sensor model measured in the test room does not flatter the
   results. Check first whether the concern is real.
+- **E-20 D-031 provisional values.** `MAX_PLAN_RETRIES_PER_STEP` 5 / 10 /
+  no cap; `OBSERVED_WINDOW_PX` 1 / 3 / 5; the hurdle's slope cap
+  (`ZERO_SLOPE_MAX` 40 / m: smoke 0.6 and 0.9 sit on it); the search-step
+  limit (30 for both methods; vision-only under smoke often runs out of
+  steps, see D-031). Report detection rate, looks, failed plans and time
+  to detection per smoke level.
 - **E-19 Smoke-aware vs smoke-unaware planner (D-024)** — *only with extra
   time*. The planner currently knows the trial's smoke level. Compare with a
   planner that always uses the clear-air model, to see how much that
@@ -1666,4 +1908,84 @@ Resolved: OPEN-3 → D-020, OPEN-6 → D-019.
 
 - **K-4 `run_trials` workers share Meshcat port 7000**; parallel runs crash
   and are logged as failed trials (test suite finding). Must be fixed before
-  data collection.
+  data collection. *Observation (D-031 batch, not a fix):* 30 fetch runs,
+  5 at a time in one container with `MESHCAT_PORT` unset, did not crash;
+  Drake moved each to the next free port (7000–7004).
+
+- **K-5 Near-clip artefact: red phone pixels with a depth of 0.1 m** ✅ fixed
+  2026-12-04 (D-031). Seen in agent 4b's batch: three runs detected the
+  phone from (3.5, 0, π) and then aimed the D-017 handoff at (3.12, −0.07,
+  0.80) instead of the table. **Cause:** both camera stand-ins sit inside
+  the WSG gripper. The D-016 search camera (0.3 m forward, 0.9 m up on the
+  base) is inside the stowed gripper, the D-017 wrist camera at the origin
+  of the wrist-camera box; the gripper body is 2–10 cm in front of the lens
+  and the fingers reach 0.10–0.14 m. The 0.1 m near clipping plane hid the
+  body and cut the fingers open. Through the cut the renderer sees the
+  fingers' inner (back) faces: VTK's colour pass culls back faces (the WSG
+  glTF meshes are single-sided) and draws the room behind them, but the
+  depth and label passes do not. So every search image had 4,720 px (rows
+  192–239, about 6 %) whose depth said 0.10–0.14 m while the colour showed
+  the room (the wrist camera: 4,759 px). From (3.5, 0, π) the phone shows up
+  in exactly that region: 197 of its 270 red pixels got a depth of about
+  0.1 m. **Fix (at the cause):** `hide_gripper_from_renderers()` in
+  `wimp/perception/zed_detector.py` removes the perception role from the
+  `wsg` and `zed_camera` model instances' geometry, for both cameras
+  (`render_gripper=True` restores the old renders for diagnostics). The
+  renderer is created with `force_to_pbr=True`: any glTF in the scene
+  switches VTK to PBR lighting, so without it hiding the gripper's glTF
+  would change the lighting of the whole image. The arm and base stay
+  rendered (real self-occlusion, the same in colour and depth). **After:**
+  from (3.5, 0, π), 523 red pixels, all with depth 0.49–0.53 m, handoff
+  target (2.825, −0.278, 0.467) vs. the true (2.85, −0.3, 0.458), and an
+  inspection plan is found. Colour is unchanged except for the two finger
+  tips (2,090 px in the bottom rows) and wrist-camera red points are
+  unchanged (1,960 at the tested inspection pose). **Safety net (extra):**
+  red pixels with depth < `MIN_RED_DEPTH` = 0.2 m are dropped from the
+  handoff points with a printed warning (never triggered after the fix).
+  **Side effects:** the calibration was re-run (42 more accepted poses,
+  D-024); the D-024 phantom-voxel source ("stowed arm, 6 % of the image")
+  was this artefact. Tests: `tests/test_near_clip.py`.
+
+- **K-6 Camera stand-ins sit inside the gripper** (found with K-5; team
+  decision, not changed). With the gripper hidden from the renderers the
+  images are consistent, but a real ZED in that spot would see the gripper,
+  and the stowed gripper still occupies the space in front of the search
+  camera. Options: (a) keep as is (the stand-ins are placeholders, D-016 /
+  D-017, until Chenise's robot description fixes the real mounts); (b) move
+  the search camera above or beside the gripper (changes every view, so
+  the NBV cache and the calibration must be re-run); (c) render the gripper
+  but cull back faces in depth as well (not available in Drake's VTK
+  parameters). Suggested: (a) until the real mounts exist.
+
+- **K-7 Collision checker aborted for about 1 % of phone poses** ✅ fixed
+  2026-12-04 (D-031 batch: vision-only, smoke 0, seed 1 crashed after
+  detection with `collision_checker.cc:599 ... 'test_interpolated_q(index)
+  == default_q(index)' failed`). Drake's `SceneGraphCollisionChecker`
+  demands that interpolating the default configuration with itself returns
+  it bit for bit; the interpolation re-normalises each floating body's
+  quaternion, and for about 1 % of rotations (22 of 2,000 random yaws on
+  the table) that changes the last bit. `GripperChecker(X_WO_est)` sets the
+  phone to its estimated (arbitrary) pose, so ~1 % of Phase-2 runs of both
+  methods aborted the whole process. Fix:
+  `planning_scene.stabilize_default_quaternions()` replaces each default
+  quaternion by its re-normalised value (a ~1e-16 change) before the checker
+  is built, in `GripperChecker` and `PlanningScene`. Tests in
+  `tests/test_grasping.py` (one finds an unstable yaw and builds both
+  checkers in a subprocess; it aborts without the fix).
+
+- **K-8 Search stuck next to a wall: reachable views banned as
+  unreachable** ✅ fixed 2026-12-04 (D-031 batch: vision-only smoke 0.6
+  seeds 0, 3, 4 reached (−0.77, 4.64, 0.06) along the north wall, then
+  failed 78–133 plans and 7–13 capped steps; seed 4 never moved again).
+  There the base cannot turn in place, so every direct candidate move of
+  `step_toward` fails, and its RRT fallback had only 80 iterations, which
+  never found "drive out, then turn". Every view was banned as unreachable
+  (D-020), although the full planner reaches it. Fix: the fallback uses
+  `FALLBACK_RRT_ITERATIONS` = 500 (`wimp/search_loop.py`; found a motion
+  toward 6 of the 10 views it had failed on, ≤ 0.7 s each; a failing
+  fallback now costs ~0.9 s instead of 0.1 s). Test:
+  `test_step_toward_escapes_a_pose_where_the_base_cannot_turn`.
+  Pre-existing in `step_toward`; exposed by D-031's whole-room loop, which
+  took the smoke-0.6 vision-only search along the north wall (and, since
+  failed plans no longer use steps, the robot kept trying from there
+  instead of running out of steps).

@@ -15,6 +15,7 @@ from pydrake.all import (
     RenderEngineVtkParams,
     RgbdSensor,
     RigidTransform,
+    Role,
     RotationMatrix,
 )
 
@@ -60,6 +61,93 @@ X_OPTICAL_FROM_CAMERA = RigidTransform(
 # Draw one reproducible detection threshold per run from this inclusive range.
 RED_PIXEL_THRESHOLD_RANGE = (20, 100)
 
+# Renderer settings of both camera stand-ins. The robot's iiwa / WSG meshes
+# are glTF, and a glTF in the scene switches RenderEngineVtk to physically
+# based (PBR) lighting for every object. PBR is forced so the room's colours
+# never depend on which robot parts are rendered (D-031,
+# hide_gripper_from_renderers): they stay exactly as measured in the D-024 /
+# D-029 calibration.
+RENDER_PARAMS = RenderEngineVtkParams(force_to_pbr=True)
+
+# Safety net (D-031): a red pixel whose depth return is closer than this is
+# not the phone. Both camera stand-ins sit inside the gripper (see
+# hide_gripper_from_renderers); its fingers are 0.10-0.14 m in front of the
+# lens, while the phone is never closer than about 0.45 m to the search camera
+# (table top just in front of the base) or 0.4 m to the wrist camera (0.5 m
+# inspection height). Since the gripper is no longer rendered this should
+# never drop anything; red_points_world prints how many it dropped.
+MIN_RED_DEPTH = 0.2
+
+
+def hide_gripper_from_renderers(plant, scene_graph) -> int:
+    """Remove the perception role from the gripper and wrist-camera
+    geometries (model instances ``wsg`` and ``zed_camera``), so the camera
+    stand-ins do not render the gripper they sit in. The base and the arm
+    stay rendered (real self-occlusion, the same in colour and depth; the
+    search voxel map drops those returns, D-023). Returns the number of
+    geometries changed. Call before the diagram is built.
+
+    Why (D-031, near-clip bug): the D-016 search camera (0.3 m forward,
+    0.9 m up on the base) sits inside the stowed WSG gripper, and the D-017
+    wrist camera at the origin of the wrist-camera box; for both, the gripper
+    body is 2-10 cm in front of the lens and the two fingers reach to
+    0.10-0.14 m. The 0.1 m near clipping plane hid the gripper body and the
+    camera box and cut the fingers open. Through the cut the renderer sees
+    the fingers' inner (back) faces: the colour pass culls back faces (the
+    WSG glTF meshes are single-sided) and draws the room behind them, the
+    depth and label passes do not. So depth reported 0.10-0.14 m in the
+    bottom rows of every search image (4,720 px, about 6 %) while the colour
+    image showed the room there, and red phone pixels in that region got a
+    depth of about 0.1 m. Without the gripper in the renderer, colour, depth
+    and labels show the same surface at every pixel. The only colour change
+    is the two finger tips (about 2,000 px in the bottom corners), which now
+    show the room like the rest of that region.
+    """
+    inspector = scene_graph.model_inspector()
+    source = plant.get_source_id()
+    changed = 0
+    for name in (scene.GRIPPER_INSTANCE, scene.CAMERA_INSTANCE):
+        instance = plant.GetModelInstanceByName(name)
+        for body_index in plant.GetBodyIndices(instance):
+            frame = plant.GetBodyFrameIdIfExists(body_index)
+            if frame is None:
+                continue
+            for geometry in inspector.GetGeometries(frame, Role.kPerception):
+                scene_graph.RemoveRole(source, geometry, Role.kPerception)
+                changed += 1
+    return changed
+
+
+def red_pixels_to_world(color, depth, X_WCamera, info, max_range):
+    """(world points (N, 3), mask, dropped) of the red pixels with a valid
+    depth return in [MIN_RED_DEPTH, max_range); ``dropped`` counts red
+    pixels whose return was closer than MIN_RED_DEPTH (the D-031 safety net)."""
+    color = np.asarray(color)
+    depth = np.asarray(depth)
+    if depth.ndim == 3 and depth.shape[2] == 1:
+        depth = depth[:, :, 0]
+    if color.shape[:2] != depth.shape:
+        raise RuntimeError(
+            f"RGB/depth shape mismatch: {color.shape[:2]} vs {depth.shape}"
+        )
+    red = red_mask(color, RED_MIN_INTENSITY, RED_DOMINANCE_RATIO)
+    with np.errstate(invalid="ignore"):
+        valid = np.isfinite(depth) & (depth > 0) & (depth < max_range)
+        too_close = valid & (depth < MIN_RED_DEPTH)
+    mask = red & valid & ~too_close
+    dropped = int(np.count_nonzero(red & too_close))
+    v, u = np.nonzero(mask)
+    if len(u) == 0:
+        return np.empty((0, 3)), mask, dropped
+    z = depth[v, u]
+    x = (u - info.center_x()) * z / info.focal_x()
+    y = (v - info.center_y()) * z / info.focal_y()
+    points_camera = np.column_stack((x, y, z))
+    points_world = (
+        X_WCamera.rotation().multiply(points_camera.T).T + X_WCamera.translation()
+    )
+    return points_world, mask, dropped
+
 
 def count_red_pixels(rgb_image: np.ndarray) -> int:
     """Count pixels passing the shared red-color mask."""
@@ -90,7 +178,10 @@ class VirtualZedRedPixelDetector:
 
     ``smoke`` (SmokeConfig or level, D-029) hazes every frame by distance and
     drops depth returns, with dropouts drawn from the run's ``seed``;
-    ``blur`` (the E-9 proxy) is applied after the haze.
+    ``blur`` (the E-9 proxy) is applied after the haze. The gripper the
+    camera sits in is not rendered (D-031, see hide_gripper_from_renderers);
+    ``render_gripper=True`` reproduces the earlier renders, near-clip
+    artefact included, for diagnostics and tests only.
     """
 
     def __init__(
@@ -99,6 +190,7 @@ class VirtualZedRedPixelDetector:
         seed: int = 0,
         blur: RgbdBlurConfig = RgbdBlurConfig(),
         smoke=None,
+        render_gripper: bool = False,
     ):
         self.minimum_red_pixels = draw_red_pixel_threshold(seed)
         self.blur = blur
@@ -110,9 +202,11 @@ class VirtualZedRedPixelDetector:
         parser = Parser(plant)
         scene.load_scene(parser, phone_pose=phone_pose)
         plant.Finalize()
+        if not render_gripper:
+            hide_gripper_from_renderers(plant, scene_graph)
 
         scene_graph.AddRenderer(
-            "zed_renderer", MakeRenderEngineVtk(RenderEngineVtkParams())
+            "zed_renderer", MakeRenderEngineVtk(RENDER_PARAMS)
         )
 
         self.info = CameraInfo(width=IMG_W, height=IMG_H, fov_y=FOV_Y)
@@ -180,6 +274,7 @@ class VirtualZedRedPixelDetector:
         self.robot_indices = scene.robot_indices(plant)
         self.q_template = plant.GetPositions(self.plant_context).copy()
         self.camera_context = self.camera.GetMyContextFromRoot(self.context)
+        self.last_red_too_close = 0   # red pixels the D-031 safety net dropped
 
     def set_phone_pose(self, X_WP: RigidTransform) -> None:
         """Move the phone for later renders (used by the D-024 calibration,
@@ -198,33 +293,17 @@ class VirtualZedRedPixelDetector:
     def red_points_world(
         self, q_base: np.ndarray, q_arm: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Return red pixels with valid depth as world-frame points and their mask."""
+        """Return red pixels with valid depth as world-frame points and their
+        mask (depth in [MIN_RED_DEPTH, CAMERA_MAX_RANGE); D-017 handoff)."""
         color, depth, X_WCamera = self._capture(
             q_base, q_arm, include_depth=True
         )
-        color = np.asarray(color.data)
-        depth = np.asarray(depth.data)
-        if depth.ndim == 3 and depth.shape[2] == 1:
-            depth = depth[:, :, 0]
-        if color.shape[:2] != depth.shape:
-            raise RuntimeError(
-                f"RGB/depth shape mismatch: {color.shape[:2]} vs {depth.shape}"
-            )
-
-        mask = red_mask(color, RED_MIN_INTENSITY, RED_DOMINANCE_RATIO)
-        mask &= np.isfinite(depth) & (depth > 0.1) & (depth < CAMERA_MAX_RANGE)
-        v, u = np.nonzero(mask)
-        if len(u) == 0:
-            return np.empty((0, 3)), mask
-
-        z = depth[v, u]
-        x = (u - self.info.center_x()) * z / self.info.focal_x()
-        y = (v - self.info.center_y()) * z / self.info.focal_y()
-        points_camera = np.column_stack((x, y, z))
-        points_world = (
-            X_WCamera.rotation().multiply(points_camera.T).T
-            + X_WCamera.translation()
-        )
+        points_world, mask, dropped = red_pixels_to_world(
+            color, depth, X_WCamera, self.info, CAMERA_MAX_RANGE)
+        self.last_red_too_close = dropped
+        if dropped:
+            print(f"WARNING: search camera: dropped {dropped} red pixels with depth "
+                  f"< {MIN_RED_DEPTH} m (not the phone; D-031 safety net)", flush=True)
         return points_world, mask
 
     def _capture(

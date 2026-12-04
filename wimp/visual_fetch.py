@@ -1,6 +1,8 @@
-"""End-to-end Purely Visual NBV Search & Fetch:
-1. Visual-only (NBV camera) belief updates over surface cells, sweeping room grids
-   nearest-first with no audio cues.
+"""End-to-end Purely Visual NBV Search & Fetch (method A):
+1. Visual-only (NBV camera) belief updates over surface cells, no audio. The
+   search loop is shared with audio_visual_fetch (wimp/search_loop.py, D-031):
+   greedy next-best view over the whole room; failed base plans do not use
+   search steps.
 2. The base planner drives between selected next-best viewpoints: skid-steer
    (D-015, default since D-028) or, with --car, the Reeds-Shepp car planner.
 3. After the red-pixel threshold, use search-view depth to approach, then
@@ -49,7 +51,6 @@ from wimp.perception.zed_detector import (
     RED_PIXEL_THRESHOLD_RANGE,
     VirtualZedRedPixelDetector,
     draw_search_views,
-    save_search_view_png,
 )
 from wimp.perception.inspection import find_inspection_plan
 from wimp.perception.wrist_camera import (
@@ -62,78 +63,14 @@ from wimp.NBV_Selection import (
     count_model,
     detection_model,
     load_or_build_nbv,
-    select_next_viewpoint,
-    update_after_look,
 )
+from wimp.search_loop import DEFAULT_SEARCH_STEPS, run_search
 from wimp.search_voxel_map import SearchVoxelMap
 
 PHONE_SIZE = (0.075, 0.15, 0.015)
 SPAWN_DROP_CLEARANCE = 0.004
 LIFT_HEIGHT = 0.15
 DT = 0.01
-STEP_DIST = 1.8  # m, longest search move toward the chosen view (step_toward)
-
-
-def assign_room_grids(
-    cells: np.ndarray,
-    room: tuple[float, float, float, float] = (-5.0, 5.0, -5.0, 5.0),
-    nx: int = 2,
-    ny: int = 2,
-) -> np.ndarray:
-    """Assign each surface cell to a coarse (nx x ny) room grid ID."""
-    x_min, x_max, y_min, y_max = room
-    ix = np.clip(((cells[:, 0] - x_min) / (x_max - x_min) * nx).astype(int), 0, nx - 1)
-    iy = np.clip(((cells[:, 1] - y_min) / (y_max - y_min) * ny).astype(int), 0, ny - 1)
-    return iy * nx + ix
-
-
-def step_toward(
-    ps: PlanningScene,
-    planner,
-    q_base: np.ndarray,
-    goal_pose: np.ndarray,
-    rng: np.random.Generator,
-    step_dist: float = 1.8,
-):
-    """Move the base continuously toward goal_pose, trying shorter strides and
-    lateral steering angles if an obstacle is directly ahead."""
-    dxy = goal_pose[:2] - q_base[:2]
-    dist = float(np.linalg.norm(dxy))
-    base_yaw = float(np.arctan2(dxy[1], dxy[0])) if dist > 1e-6 else float(q_base[2])
-
-    if dist <= step_dist:
-        target = goal_pose.copy()
-    else:
-        direction = dxy / dist
-        xy = q_base[:2] + step_dist * direction
-        target = np.array([xy[0], xy[1], base_yaw])
-
-    strides = []
-    for s in (min(dist, step_dist), min(dist, 1.0), min(dist, 0.6)):
-        if s > 1e-3 and all(abs(s - prev) > 0.05 for prev in strides):
-            strides.append(s)
-
-    for stride in strides:
-        for ang_off in (0.0, 0.4, -0.4, 0.8, -0.8, 1.3, -1.3):
-            if ang_off == 0.0 and abs(stride - dist) < 1e-3:
-                cand = goal_pose.copy()
-            else:
-                th = base_yaw + ang_off
-                xy = q_base[:2] + stride * np.array([np.cos(th), np.sin(th)])
-                cand = np.array([xy[0], xy[1], th])
-
-            if not ps.is_free(ps.full_q(q_base=cand, q_arm=ps.arm_stow())):
-                continue
-            if planner.edge_is_free(q_base, cand):
-                plan = planner.plan(q_base, cand, rng=rng)
-                if plan is not None:
-                    return plan
-
-    if ps.is_free(ps.full_q(q_base=target, q_arm=ps.arm_stow())):
-        return planner.plan(
-            q_base, target, rng=rng, max_iterations=80, shortcut_iterations=10
-        )
-    return None
 
 
 def planner_failure(planner) -> str:
@@ -174,7 +111,9 @@ def draw_surface_belief(meshcat, cells: np.ndarray, b: np.ndarray, path: str, vi
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--steps", type=int, default=30, help="max NBV visual search steps")
+    ap.add_argument("--steps", type=int, default=DEFAULT_SEARCH_STEPS,
+                    help="max search steps (looks); failed base plans do not count "
+                         "(D-031). Same default for both methods.")
     ap.add_argument("--car", action="store_true",
                     help="car-like Reeds-Shepp base planner (D-022) instead of the "
                          "default skid-steer planner (D-015, default since D-028)")
@@ -285,153 +224,34 @@ def main():
         flush=True,
     )
 
-    b = np.full(len(cells), 1.0 / len(cells))
-    q_base = ps.default_base_q()
     q_arm_stow = ps.arm_stow()
-    base_trajs = []
-    full_path = [q_base.copy()]
-    belief_history = []
-    bans = ViewBans(viewpoints)  # D-020: views looked from or unreachable
-    found = False
-    viewpoints_visited = 0
-    # Free / occupied / unknown map from the search camera's depth (D-023).
-    search_map = SearchVoxelMap()
-    t_map = t_select = 0.0
-    shown_views = []   # --show-camera
     camera_dir = os.path.join(scene.REPO_ROOT, "outputs",
                               f"visual_fetch_camera_smoke{smoke.level:g}")
     if args.show_camera and os.path.isdir(camera_dir):
         for old in os.listdir(camera_dir):   # images of an earlier run
             if old.startswith("look_") and old.endswith(".png"):
                 os.remove(os.path.join(camera_dir, old))
-    partial_sightings = 0
 
-    # --- Phase 1: Purely Visual Grid-First NBV Search -----------------------
-    grid_ids = assign_room_grids(cells, nx=2, ny=2)
-    unique_grids = np.unique(grid_ids)
-    grid_centers = {
-        int(g): cells[grid_ids == g, :2].mean(axis=0) for g in unique_grids
-    }
-    active_grid = None
-    cleared_grids = set()
-    grid_steps = 0
-    MAX_STEPS_PER_GRID = 7
-
-    print("\n=== Phase 1: Purely Visual Grid-First NBV Search ===")
-    for step in range(args.steps):
-        belief_history.append((step, b.copy()))
-        grid_mass = {int(g): float(b[grid_ids == g].sum()) for g in unique_grids}
-
-        # Switch grids if cleared, belief < 5%, or we hit the per-grid step cap
-        if (
-            active_grid is None
-            or active_grid in cleared_grids
-            or grid_mass[active_grid] < 0.05
-            or grid_steps >= MAX_STEPS_PER_GRID
-        ):
-            if active_grid is not None and (
-                grid_mass[active_grid] < 0.05 or grid_steps >= MAX_STEPS_PER_GRID
-            ):
-                cleared_grids.add(active_grid)
-            remaining = [int(g) for g in unique_grids if int(g) not in cleared_grids]
-            if remaining:
-                active_grid = min(
-                    remaining,
-                    key=lambda g: float(np.linalg.norm(grid_centers[g] - q_base[:2])),
-                )
-                grid_steps = 0
-                print(
-                    f"Step {step:2d} (grid) : targeting Grid {active_grid} "
-                    f"(remaining belief={100 * grid_mass[active_grid]:.1f}%)",
-                    flush=True,
-                )
-            else:
-                active_grid = None
-
-        # Focus NBV on the active grid
-        if active_grid is not None:
-            b_focus = np.where(grid_ids == active_grid, b, 0.0)
-            b_focus = b_focus / b_focus.sum() if b_focus.sum() > 0 else b
-        else:
-            b_focus = b
-
-        t0 = time.time()
-        v, chance = select_next_viewpoint(
-            b_focus, P, q_base, viewpoints, banned=bans.banned,
-            voxel_map=search_map, cells=cells,
-        )
-        t_select += time.time() - t0
-        if chance < 1e-4:
-            if active_grid is not None:
-                print(f"Step {step:2d} (grid) : Grid {active_grid} cleared; switching grids.", flush=True)
-                cleared_grids.add(active_grid)
-                continue
-            print("No reachable NBV viewpoint left.", flush=True)
-            break
-
-        goal_pose = viewpoints[v]
-        plan = step_toward(ps, planner, q_base, goal_pose, rng, step_dist=STEP_DIST)
-        if plan is None:
-            bans.unreachable(v)
-            continue
-
-        # Within one move of the view: this move tried to reach it (D-020).
-        tried_to_reach = np.linalg.norm(goal_pose[:2] - q_base[:2]) <= STEP_DIST
-        base_trajs.append(plan.trajectory)
-        full_path.extend(plan.path[1:])
-        q_base = end_pose(plan.trajectory)
-
-        # Render the search camera at the actual pose q_base: red-pixel
-        # detection, and its depth updates the voxel map (D-023).
-        view = detector.look(q_base, q_arm_stow)
-        if args.show_camera:
-            shown_views.append(view)
-            save_search_view_png(
-                view, os.path.join(camera_dir, f"look_{len(shown_views):02d}.png"))
-        t0 = time.time()
-        search_map.integrate_view(view)
-        t_map += time.time() - t0
-        found, red_pixels = view.found, view.red_pixels
-        viewpoints_visited += 1
-        print(
-            f"Step {step:2d} (look) : Grid {active_grid} | pose={np.round(q_base, 2)} | "
-            f"red_pixels={red_pixels} / {detector.minimum_red_pixels} | found={found} | "
-            f"map occ/free={search_map.counts()['occupied']}/{search_map.counts()['free']}",
-            flush=True,
-        )
-        if found:
-            print(
-                "Red-pixel threshold reached; stopping NBV and using detection-view depth.",
-                flush=True,
-            )
-            break
-
-        # Count-aware Bayes update (D-030; no audio): the likelihood of this
-        # red-pixel count if the phone were at each cell. Only cells the
-        # depth image actually reached count as looked at (D-023); a partial
-        # sighting (0 < n < threshold) raises the cells that explain it.
-        b, info = update_after_look(b, red_pixels, q_base, cells, view, counts)
-        partial_sightings += red_pixels > 0
-        print(
-            f"Step {step:2d} (update): count-aware (D-030), n={red_pixels}"
-            f"{' PARTIAL SIGHTING' if red_pixels > 0 else ''} | belief on observed cells "
-            f"{info['mass_observed_before']:.3f} -> {info['mass_observed_after']:.3f}",
-            flush=True,
-        )
-
-        grid_steps += 1
-        # D-020: ban the views actually looked from (position and heading),
-        # and the target after repeated failed tries to reach it.
-        bans.looked(q_base, target=v, tried_to_reach=tried_to_reach)
-
-    print(
-        f"Search map: {search_map.n_views} views integrated in {t_map:.1f} s; "
-        f"viewpoint selection {t_select:.1f} s; {partial_sightings} partial sightings",
-        flush=True,
+    # --- Phase 1: vision-only NBV search (shared loop, D-031; no audio) -----
+    print("\n=== Phase 1: Vision-only NBV search (greedy over the whole room) ===")
+    search = run_search(
+        ps=ps, planner=planner, cells=cells, viewpoints=viewpoints, P=P,
+        detector=detector, counts=counts,
+        bans=ViewBans(viewpoints),            # D-020: looked from or unreachable
+        search_map=SearchVoxelMap(),          # free / occupied / unknown (D-023)
+        q_base=ps.default_base_q(),
+        belief=np.full(len(cells), 1.0 / len(cells)),
+        steps=args.steps, rng=rng,
+        before_step=None,                     # method A: no audio
+        camera_dir=camera_dir if args.show_camera else None,
     )
+    q_base, found = search.q_base, search.found
+    base_trajs, full_path = search.base_trajs, search.full_path
+    belief_history, shown_views = search.belief_history, search.views
+    viewpoints_visited = search.looks
     print_base_motion("search", base_trajs)
     if not found:
-        raise SystemExit("Visual search did not detect the phone within max steps.")
+        raise SystemExit(f"Visual search did not detect the phone ({search.stop_reason}).")
 
     # --- Phase 2: RGB-D-directed approach and wrist-camera grasp estimate ---
     print("\n=== Phase 2: RGB-D-directed wrist-camera inspection ===", flush=True)

@@ -119,40 +119,121 @@ FALSE_RED_MAX_COUNT = 100            # = top of the red-pixel threshold range (D
 COUNT_MODEL_FLOOR = 1.0 - MAX_DETECT
 
 
+def lognormal_count_logpmf(n, rng_m, k, alpha, sigma):
+    """log P(round(X) = n) for X log-normal with median k * d^-alpha and
+    log-spread sigma (vectorised over n and d), in log space so far tails do
+    not underflow. A count 0 is the mass of X below 0.5."""
+    from scipy.special import log_ndtr
+
+    n = np.asarray(n, dtype=float)
+    d = np.asarray(rng_m, dtype=float)
+    log_mu = np.log(k) - alpha * np.log(d)
+    hi = (np.log(n + 0.5) - log_mu) / sigma
+    lo = (np.log(np.maximum(n - 0.5, 1e-300)) - log_mu) / sigma
+    lo = np.where(n >= 1, lo, -np.inf)
+    # log(Phi(b) - Phi(a)) = log Phi(b) + log1p(-exp(log Phi(a) - log Phi(b))),
+    # on the upper tail with (-b, -a) swapped so it does not cancel to 0.
+    upper = lo > 0
+    a = np.where(upper, -hi, lo)
+    b = np.where(upper, -lo, hi)
+    la, lb = log_ndtr(a), log_ndtr(b)
+    with np.errstate(divide="ignore"):
+        return lb + np.log1p(-np.exp(np.minimum(la - lb, 0.0)))
+
+
 @dataclass(frozen=True)
 class CountModel:
-    """Red-pixel count of an unoccluded phone at camera distance d (D-030):
-    n = round(X), X log-normal with median k * d^-alpha (pixels; d in m) and
-    standard deviation sigma of ln X. P(n = 0) is the mass of X below 0.5.
-    Fitted per sensor condition by wimp/calibrate_detection.py."""
+    """Red-pixel count n of an unoccluded phone at camera distance d (D-030,
+    zero term D-031). Fitted per sensor condition by
+    wimp/calibrate_detection.py.
+
+    Positive counts: n = round(X), X log-normal with median k * d^-alpha
+    (pixels; d in m) and standard deviation sigma of ln X.
+    Zero counts: with the hurdle term (``zero_a``, ``zero_b`` given; D-031)
+    P(n = 0 | d) = 1 / (1 + exp(-(zero_a + zero_b * d))), a logistic in
+    distance, and the positive counts follow the log-normal restricted to
+    X >= 0.5 (so round(X) >= 1). Without it (D-030's form) P(n = 0) is the
+    log-normal's own mass below 0.5.
+    """
 
     k: float
     alpha: float
     sigma: float
+    zero_a: float | None = None
+    zero_b: float | None = None
 
     def __post_init__(self):
         if not (self.k > 0 and np.isfinite(self.alpha) and self.sigma > 0):
             raise ValueError("need k > 0, finite alpha and sigma > 0")
+        if (self.zero_a is None) != (self.zero_b is None):
+            raise ValueError("give both zero_a and zero_b, or neither")
+        if self.hurdle and not (np.isfinite(self.zero_a) and np.isfinite(self.zero_b)):
+            raise ValueError("zero_a and zero_b must be finite")
 
-    def median(self, rng_m):
-        """Median count at distance rng_m (m)."""
-        return self.k * np.asarray(rng_m, dtype=float) ** (-self.alpha)
+    @property
+    def hurdle(self) -> bool:
+        return self.zero_a is not None
 
-    def pmf(self, n, rng_m):
-        """P(count = n | phone at distance rng_m), vectorised over rng_m."""
+    def _log_mu(self, rng_m):
+        return np.log(self.k) - self.alpha * np.log(np.asarray(rng_m, dtype=float))
+
+    def _z0(self, rng_m):
+        """Standardised log-normal value of X = 0.5 (round(X) = 0 below it)."""
+        return (np.log(0.5) - self._log_mu(rng_m)) / self.sigma
+
+    def p_zero(self, rng_m):
+        """P(count = 0 | distance rng_m)."""
+        if self.hurdle:
+            from scipy.special import expit
+
+            return expit(self.zero_a + self.zero_b * np.asarray(rng_m, dtype=float))
+        return ndtr(self._z0(rng_m))
+
+    def log_pmf(self, n, rng_m):
+        """log P(count = n | phone at distance rng_m), vectorised over rng_m."""
         n = int(n)
         if n < 0:
             raise ValueError("count must be non-negative")
         d = np.asarray(rng_m, dtype=float)
-        log_mu = np.log(self.k) - self.alpha * np.log(d)
-        hi = (np.log(n + 0.5) - log_mu) / self.sigma
+        if not self.hurdle:
+            return lognormal_count_logpmf(n, d, self.k, self.alpha, self.sigma)
+        eta = self.zero_a + self.zero_b * d
         if n == 0:
-            return ndtr(hi)
-        lo = (np.log(n - 0.5) - log_mu) / self.sigma
-        # Upper-tail form where both ends are above the median, so the
-        # difference of two numbers close to 1 does not cancel to 0.
-        upper = lo > 0
-        return np.where(upper, ndtr(-lo) - ndtr(-hi), ndtr(hi) - ndtr(lo))
+            return -np.logaddexp(0.0, -eta)                # log expit(eta)
+        from scipy.special import log_ndtr
+
+        return (-np.logaddexp(0.0, eta)                     # log(1 - P(0))
+                + lognormal_count_logpmf(n, d, self.k, self.alpha, self.sigma)
+                - log_ndtr(-self._z0(d)))                   # / P(X >= 0.5)
+
+    def pmf(self, n, rng_m):
+        """P(count = n | phone at distance rng_m), vectorised over rng_m."""
+        return np.exp(self.log_pmf(n, rng_m))
+
+    def quantile(self, p, rng_m):
+        """Quantile of the continuous count X (n = round(X)) at probability p:
+        0 where p is within the zero mass of the hurdle model."""
+        from scipy.special import ndtri
+
+        d = np.asarray(rng_m, dtype=float)
+        log_mu = self._log_mu(d)
+        if not self.hurdle:
+            return np.exp(log_mu + self.sigma * ndtri(p))
+        p0 = self.p_zero(d)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            # Within the positive part: the (1 - p') upper quantile of X
+            # given X >= 0.5, in upper-tail form for numerical stability.
+            tail = (1.0 - (p - p0) / (1.0 - p0)) * ndtr(-self._z0(d))
+            x = np.exp(log_mu - self.sigma * ndtri(tail))
+        x = np.where(tail > 0, x, 0.5)
+        return np.where(p <= p0, 0.0, x)
+
+    def median(self, rng_m):
+        """Median of the continuous count X at distance rng_m (m); without
+        the zero term k * d^-alpha."""
+        if not self.hurdle:
+            return self.k * np.asarray(rng_m, dtype=float) ** (-self.alpha)
+        return self.quantile(0.5, rng_m)
 
 
 def false_red_pmf(n, rate=FALSE_RED_RATE, max_count=FALSE_RED_MAX_COUNT) -> float:
@@ -256,13 +337,17 @@ def detection_model(blur=None, path=DETECTION_CALIBRATION, smoke=None) -> Detect
 
 def count_model(blur=None, smoke=None, path=DETECTION_CALIBRATION) -> CountModel:
     """The fitted red-pixel count model of the trial's sensor condition
-    (D-030), from the same calibration file as detection_model."""
+    (D-030; with the D-031 zero-count term if the calibration has one), from
+    the same calibration file as detection_model."""
     c = _calibration_entry(blur, smoke, path)
     if "count_model" not in c:
         raise KeyError(f"{path} has no count model for {c['key']!r}; re-run "
                        "`python -m wimp.calibrate_detection`")
     m = c["count_model"]
-    return CountModel(float(m["k"]), float(m["alpha"]), float(m["sigma"]))
+    zero = m.get("zero_logit")
+    return CountModel(float(m["k"]), float(m["alpha"]), float(m["sigma"]),
+                      None if zero is None else float(zero["a"]),
+                      None if zero is None else float(zero["b"]))
 
 
 def wrap(a):

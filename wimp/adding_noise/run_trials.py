@@ -258,6 +258,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--trials", type=int, default=50)
     parser.add_argument("--seed", type=int, default=0, help="first paired trial seed")
+    # Same as wimp.search_loop.DEFAULT_SEARCH_STEPS (D-031; not imported here
+    # to keep the runner free of Drake imports).
     parser.add_argument("--steps", type=int, default=30, help="search-step limit per run")
     parser.add_argument("--timeout-s", type=float, default=900.0)
     parser.add_argument(

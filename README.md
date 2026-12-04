@@ -128,11 +128,19 @@ y in [-0.55, 0.55] (the table top spans x 2.5–3.1, y −0.6–0.6, z = 0.45).
 ### Search and fetch using camera-derived grasp geometry
 
 ```sh
-python -m wimp.visual_fetch --steps 30
-python -m wimp.audio_visual_fetch --steps 15
+python -m wimp.visual_fetch                      # method A (vision only)
+python -m wimp.audio_visual_fetch                # method B (audio + vision)
+python -m wimp.visual_fetch --steps 40           # search-step limit (default 30, both)
 python -m wimp.visual_fetch --smoke 0.6          # smoke level 0 (default) .. 1 (D-029)
 python -m wimp.visual_fetch --car --radius 0.6   # car-like base instead of skid-steer
 ```
+
+Both run the same search loop (`wimp/search_loop.py`, D-031): greedy
+next-best view over the whole room, one look per step; method B only adds
+an audio update of the belief before each step. A view the base cannot
+plan to is banned and the next one is tried without using a step. Each run
+prints a `SEARCH_STATS {json}` line (looks, failed plans, capped steps,
+partial sightings, stop reason) after the search.
 
 `--smoke LEVEL` hazes both cameras (search and wrist): each pixel fades
 toward smoke grey with its distance, and its depth return drops out with

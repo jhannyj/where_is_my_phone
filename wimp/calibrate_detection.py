@@ -18,8 +18,9 @@ measures what the detector actually does and fits ``full_range``,
 0.9 (D-029) and every E-9 blur mode x sigma at the default kernel. The
 planner then uses the fitted values of the trial's condition. For the
 count-aware belief update (D-030) it also fits, per condition, the count
-model n ~ round(LogNormal(median k d^-alpha, sigma)) by maximum likelihood
-(``NBV_Selection.CountModel``).
+model by maximum likelihood (``NBV_Selection.CountModel``): a hurdle model
+(D-031) with P(n = 0 | d) = expit(a + b d) and, for n >= 1,
+n ~ round(LogNormal(median k d^-alpha, sigma)) given n >= 1.
 
 Method:
 1. Phone locations are drawn from the planner's own surface cells
@@ -53,9 +54,13 @@ Method:
    the fitted plateau capped at ``NBV_Selection.MAX_DETECT`` (0.95, so a miss
    never zeroes the belief), with the two ranges refitted at that cap.
    Fits per fixed threshold (20, 40, ..., 100) are stored for reference.
-5. Count model (D-030, provisional form): maximum likelihood of
-   (k, alpha, sigma) over all samples of the condition, with the count the
-   rounded log-normal (a count 0 is the mass below 0.5).
+5. Count model (D-030, zero term D-031; provisional form): maximum
+   likelihood. The zero part (a, b) is a logistic regression of [n = 0] on
+   distance over all samples of the condition; the positive part
+   (k, alpha, sigma) is the rounded log-normal conditioned on n >= 1, fitted
+   on the samples with n >= 1 (the hurdle likelihood factorises). D-030's
+   single log-normal fit is kept in the JSON for comparison
+   (``lognormal_only``). ``--refit-only`` refits from the saved CSV.
 
 Outputs (``--out-dir``, default ``data/calibration/``):
 * ``detection_counts.csv``: one row per accepted pose, its geometry, and the
@@ -68,7 +73,8 @@ Outputs (``--out-dir``, default ``data/calibration/``):
 * ``detection_range.png``: hit rate vs distance per condition with the fits
   (top row: smoke levels).
 * ``count_model.png``: red-pixel counts vs distance per smoke level with the
-  fitted count model (median and 10-90 % band) and P(count = 0).
+  fitted count model (median and 10-90 % band) and P(count = 0) (hurdle,
+  D-031; dashed: D-030's log-normal-only model).
 """
 
 import argparse
@@ -283,34 +289,65 @@ def fit_condition(d, counts, threshold_range, cap=None):
 
 
 def count_logpmf(n, d, k, alpha, sigma):
-    """log P(count = n | distance d) of the D-030 count model (vectorised),
-    computed in log space so far tails do not underflow to log(0)."""
+    """log P(count = n | distance d) of the D-030 log-normal count model
+    without the zero term (vectorised; NBV_Selection.lognormal_count_logpmf)."""
+    return nbv.lognormal_count_logpmf(n, d, k, alpha, sigma)
+
+
+# D-031 zero-count term: P(n = 0 | d) = expit(a + b d). Provisional bounds of
+# the maximum-likelihood fit (need team confirmation, D-031):
+# - b >= 0: a phone never shows up more often from farther away;
+# - b <= ZERO_SLOPE_MAX: the measured zero fraction jumps from 0 to 1 within
+#   one or two 0.25 m distance steps of the calibration grid (smoke 0.6 / 0.9),
+#   where the unbounded maximum-likelihood slope is infinite (separated data).
+#   40 /m is a 10-90 % transition of 0.11 m, about half a grid step: as sharp as
+#   the measurement can resolve. Alternative: a Firth / weak-prior fit.
+# - |a| <= ZERO_INTERCEPT_MAX: with no zero count at all (clear air, blur)
+#   the fit runs to this bound and P(0) is ~0 at every distance.
+ZERO_SLOPE_MAX = 40.0
+ZERO_INTERCEPT_MAX = 300.0
+
+
+def fit_zero_logistic(d, counts):
+    """Maximum-likelihood (a, b) of P(count = 0 | d) = expit(a + b d) (D-031),
+    with b in [0, ZERO_SLOPE_MAX] and |a| <= ZERO_INTERCEPT_MAX."""
+    from scipy.optimize import minimize
+    from scipy.special import expit
+
+    d = np.asarray(d, dtype=float)
+    z = (np.asarray(counts) == 0).astype(float)
+
+    def nll(theta):
+        eta = theta[0] + theta[1] * d
+        return float(np.sum(np.logaddexp(0.0, eta) - z * eta))
+
+    def grad(theta):
+        g = expit(theta[0] + theta[1] * d) - z
+        return np.array([g.sum(), (g * d).sum()])
+
+    bounds = [(-ZERO_INTERCEPT_MAX, ZERO_INTERCEPT_MAX), (0.0, ZERO_SLOPE_MAX)]
+    best = None
+    frac = np.clip(z.mean(), 1e-3, 1 - 1e-3)
+    for start in ([np.log(frac / (1 - frac)), 0.0], [-10.0, 3.0], [-60.0, 20.0]):
+        res = minimize(nll, start, jac=grad, method="L-BFGS-B", bounds=bounds,
+                       options={"maxiter": 5000, "ftol": 1e-12, "gtol": 1e-9})
+        if best is None or res.fun < best.fun:
+            best = res
+    a, b = (float(v) for v in best.x)
+    return a, b, float(best.fun)
+
+
+def _fit_lognormal(d, n, truncated):
+    """Maximum-likelihood (k, alpha, sigma, nll) of the log-normal count part.
+    ``truncated``: fit only the positive counts given n >= 1 (hurdle, D-031);
+    otherwise all counts with the log-normal's own zero mass (D-030)."""
+    from scipy.optimize import minimize
     from scipy.special import log_ndtr
 
-    n = np.asarray(n, dtype=float)
-    d = np.asarray(d, dtype=float)
-    log_mu = np.log(k) - alpha * np.log(d)
-    hi = (np.log(n + 0.5) - log_mu) / sigma
-    lo = (np.log(np.maximum(n - 0.5, 1e-300)) - log_mu) / sigma
-    lo = np.where(n >= 1, lo, -np.inf)
-    upper = lo > 0
-    # log(Phi(b) - Phi(a)) = log Phi(b) + log1p(-exp(log Phi(a) - log Phi(b))),
-    # on the upper tail with (-b, -a) swapped.
-    a = np.where(upper, -hi, lo)
-    b = np.where(upper, -lo, hi)
-    la, lb = log_ndtr(a), log_ndtr(b)
-    with np.errstate(divide="ignore"):
-        return lb + np.log1p(-np.exp(np.minimum(la - lb, 0.0)))
-
-
-def fit_count_model(d, counts):
-    """Maximum-likelihood (k, alpha, sigma) of the D-030 count model for
-    samples (distance, red-pixel count), with fit-quality numbers."""
-    from scipy.optimize import minimize
-
-    d = np.asarray(d, dtype=float)
-    n = np.asarray(counts, dtype=float)
     pos = n > 0
+    if truncated:
+        d, n = d[pos], n[pos]
+        pos = np.ones(len(n), dtype=bool)
     if pos.sum() >= 3:   # start: least squares on log counts of n > 0
         A = np.column_stack([np.ones(pos.sum()), -np.log(d[pos])])
         (c0, a0), *_ = np.linalg.lstsq(A, np.log(n[pos]), rcond=None)
@@ -320,7 +357,11 @@ def fit_count_model(d, counts):
 
     def nll(theta):
         logk, alpha, logs = theta
-        return -float(np.sum(count_logpmf(n, d, np.exp(logk), alpha, np.exp(logs))))
+        k, sigma = np.exp(logk), np.exp(logs)
+        ll = count_logpmf(n, d, k, alpha, sigma)
+        if truncated:   # condition on round(X) >= 1, i.e. X >= 0.5
+            ll = ll - log_ndtr((np.log(k) - alpha * np.log(d) - np.log(0.5)) / sigma)
+        return -float(np.sum(ll))
 
     best = None
     for start in ([c0, a0, np.log(s0)], [c0, a0 + 2.0, np.log(s0) + 0.5],
@@ -331,41 +372,75 @@ def fit_count_model(d, counts):
         if best is None or res.fun < best.fun:
             best = res
     logk, alpha, logs = best.x
-    k, sigma = float(np.exp(logk)), float(np.exp(logs))
-    return {"k": round(k, 4), "alpha": round(float(alpha), 4), "sigma": round(sigma, 4),
-            "neg_log_lik_per_sample": round(float(best.fun) / len(n), 4),
-            "fit": count_fit_quality(d, n, k, float(alpha), sigma)}
+    return float(np.exp(logk)), float(alpha), float(np.exp(logs)), float(best.fun)
 
 
-def count_fit_quality(d, n, k, alpha, sigma):
+def fit_count_model(d, counts):
+    """Maximum-likelihood count model of one sensor condition (D-030, D-031
+    hurdle form) for samples (distance, red-pixel count), with fit quality.
+
+    Hurdle: P(0 | d) = expit(a + b d) (fit_zero_logistic, all samples);
+    positive counts: the log-normal (k, alpha, sigma) given round(X) >= 1,
+    fitted on the samples with n >= 1. The likelihood factorises, so the two
+    parts are fitted separately. ``lognormal_only`` keeps D-030's single
+    log-normal fit for comparison."""
+    d = np.asarray(d, dtype=float)
+    n = np.asarray(counts, dtype=float)
+    a, b, nll_zero = fit_zero_logistic(d, n)
+    if np.any(n > 0):
+        k, alpha, sigma, nll_pos = _fit_lognormal(d, n, truncated=True)
+    else:   # never a red pixel: the positive part is never used
+        k, alpha, sigma, nll_pos = 1.0, 2.0, 1.0, 0.0
+    k0, alpha0, sigma0, nll0 = _fit_lognormal(d, n, truncated=False)
+    model = nbv.CountModel(k, alpha, sigma, a, b)
+    fit0 = count_fit_quality(d, n, nbv.CountModel(k0, alpha0, sigma0))
+    d50 = -a / b if b > 0 else None
+    return {
+        "k": round(k, 4), "alpha": round(alpha, 4), "sigma": round(sigma, 4),
+        "zero_logit": {"a": round(a, 4), "b": round(b, 4),
+                       "d50_m": None if d50 is None or d50 > 100 else round(d50, 3)},
+        "neg_log_lik_per_sample": round((nll_zero + nll_pos) / len(n), 4),
+        "fit": count_fit_quality(d, n, model),
+        "lognormal_only": {"k": round(k0, 4), "alpha": round(alpha0, 4),
+                           "sigma": round(sigma0, 4),
+                           "neg_log_lik_per_sample": round(nll0 / len(n), 4),
+                           # Summary only (the per-distance table is in "fit"
+                           # for the hurdle model).
+                           "fit": {key: v for key, v in fit0.items()
+                                   if key.startswith("max_abs_")}},
+    }
+
+
+def count_fit_quality(d, n, model):
     """Per distance level: measured vs model median count, fraction of
     zero counts vs model P(0), and how many samples fall below the model's
     10 % / above its 90 % quantile (0.10 each if the spread is right)."""
-    from scipy.special import ndtr
-
     levels = np.unique(np.round(d, 2))
-    z10, z90 = -1.2816, 1.2816
     rows = {"distance_m": [float(x) for x in levels], "n": [], "median_measured": [],
             "median_model": [], "zero_frac_measured": [], "p_zero_model": [],
             "frac_below_q10": [], "frac_above_q90": []}
     for lv in levels:
         sel = np.round(d, 2) == lv
-        mu = k * lv ** (-alpha)
-        q10, q90 = mu * np.exp(z10 * sigma), mu * np.exp(z90 * sigma)
+        q10, q50, q90 = (float(model.quantile(p, lv)) for p in (0.1, 0.5, 0.9))
         rows["n"].append(int(sel.sum()))
         rows["median_measured"].append(float(np.median(n[sel])))
-        rows["median_model"].append(round(float(mu), 2))
+        rows["median_model"].append(round(q50, 2))
         rows["zero_frac_measured"].append(round(float(np.mean(n[sel] == 0)), 4))
-        rows["p_zero_model"].append(round(float(ndtr((np.log(0.5) - np.log(mu)) / sigma)), 4))
+        rows["p_zero_model"].append(round(float(model.p_zero(lv)), 4))
+        # n = round(X): below the 10 % quantile of X means n + 0.5 < q10.
         rows["frac_below_q10"].append(round(float(np.mean(n[sel] + 0.5 < q10)), 4))
         rows["frac_above_q90"].append(round(float(np.mean(n[sel] - 0.5 > q90)), 4))
     zero_err = np.abs(np.array(rows["zero_frac_measured"]) - np.array(rows["p_zero_model"]))
-    log_med_err = np.abs(np.log((np.array(rows["median_measured"]) + 0.5)
-                                / (np.array(rows["median_model"]) + 0.5)))
+    med_m = np.array(rows["median_measured"])
+    log_med_err = np.abs(np.log((med_m + 0.5) / (np.array(rows["median_model"]) + 0.5)))
     rows["max_abs_zero_frac_error"] = round(float(zero_err.max()), 4)
     rows["max_abs_zero_frac_error_at_m"] = float(levels[int(np.argmax(zero_err))])
     rows["max_abs_log_median_ratio"] = round(float(log_med_err.max()), 4)
     rows["max_abs_log_median_ratio_at_m"] = float(levels[int(np.argmax(log_med_err))])
+    # Where the median is 5-300 px (the range the D-030 check looks at).
+    mid = (med_m >= 5) & (med_m <= 300)
+    rows["max_abs_log_median_ratio_5_300px"] = (
+        round(float(log_med_err[mid].max()), 4) if mid.any() else None)
     return rows
 
 
@@ -861,21 +936,26 @@ def plot_counts(params, rows, path):
     x = np.linspace(0.55, 5.1, 200)
     for j, p in enumerate(conds):
         m = p["count_model"]
+        z = m.get("zero_logit")
+        model = nbv.CountModel(m["k"], m["alpha"], m["sigma"],
+                               None if z is None else z["a"], None if z is None else z["b"])
         n = np.array([r["red_px_" + p["key"]] for r in rows])
         ax = axes[0, j]
         ax.scatter(d + jitter, n + 0.5, s=4, color=BLUE, alpha=0.25, linewidths=0,
                    label="measured (count + 0.5)")
-        mu = m["k"] * x ** (-m["alpha"])
-        ax.plot(x, mu, color=ORANGE, linewidth=2, label="model median k d$^{-\\alpha}$")
-        ax.fill_between(x, mu * np.exp(-1.2816 * m["sigma"]), mu * np.exp(1.2816 * m["sigma"]),
+        q50 = model.quantile(0.5, x)
+        ax.plot(x, q50 + 0.5, color=ORANGE, linewidth=2, label="model median (+0.5)")
+        ax.fill_between(x, model.quantile(0.1, x) + 0.5, model.quantile(0.9, x) + 0.5,
                         color=ORANGE, alpha=0.15, linewidth=0, label="model 10-90 %")
         lo, hi = params["detector"]["threshold_range"]
         ax.axhspan(lo, hi, color=GRAY, alpha=0.12, linewidth=0, label="threshold range")
         ax.set_yscale("log")
         ax.set_ylim(0.4, 3000)
         title = "clear air" if p["key"] == "none" else f"smoke {p['smoke']:g}"
+        zero_txt = ("" if z is None or z.get("d50_m") is None
+                    else f", P(0)=0.5 at {z['d50_m']:.2f} m")
         ax.set_title(f"{title}\nk={m['k']:.0f} px, $\\alpha$={m['alpha']:.2f}, "
-                     f"$\\sigma$={m['sigma']:.2f}", fontsize=9, color=TEXT)
+                     f"$\\sigma$={m['sigma']:.2f}{zero_txt}", fontsize=9, color=TEXT)
         _style(ax, TEXT2, GRID)
         if j == 0:
             ax.set_ylabel("red pixels (+0.5, log)", fontsize=8, color=TEXT2)
@@ -883,9 +963,13 @@ def plot_counts(params, rows, path):
         ax2 = axes[1, j]
         ax2.plot(f["distance_m"], f["zero_frac_measured"], linestyle="none", marker="o",
                  markersize=4.5, color=BLUE, label="measured fraction with 0 px")
-        from scipy.special import ndtr
-        ax2.plot(x, ndtr((np.log(0.5) - np.log(mu)) / m["sigma"]), color=ORANGE, linewidth=2,
-                 label="model P(0)")
+        ax2.plot(x, model.p_zero(x), color=ORANGE, linewidth=2,
+                 label="model P(0) (hurdle, D-031)")
+        if "lognormal_only" in m:
+            old = m["lognormal_only"]
+            ax2.plot(x, nbv.CountModel(old["k"], old["alpha"], old["sigma"]).p_zero(x),
+                     color=GRAY, linewidth=1.5, linestyle="--",
+                     label="log-normal only P(0) (D-030)")
         ax2.set_ylim(-0.03, 1.03)
         _style(ax2, TEXT2, GRID)
         ax2.set_xlabel("camera-to-phone distance (m)", fontsize=8, color=TEXT2)
@@ -894,8 +978,9 @@ def plot_counts(params, rows, path):
     h1, l1 = axes[0, 0].get_legend_handles_labels()
     h2, l2 = axes[1, 0].get_legend_handles_labels()
     fig.legend(h1 + h2, l1 + l2, loc="lower center", ncol=6, frameon=False, fontsize=8)
-    fig.suptitle("Red-pixel count model of the belief update per smoke level (D-030): "
-                 "count = round(LogNormal(k d^-alpha, sigma))", fontsize=11, color=TEXT)
+    fig.suptitle("Red-pixel count model of the belief update per smoke level (D-030, D-031): "
+                 "P(0) logistic in d; count >= 1: round(LogNormal(k d^-alpha, sigma))",
+                 fontsize=11, color=TEXT)
     fig.tight_layout(rect=(0, 0.06, 1, 0.96))
     fig.savefig(path, dpi=110)
     plt.close(fig)
@@ -1002,8 +1087,12 @@ def main(argv=None):
                        "`python -m wimp.calibrate_detection`.",
         "model": "p(d) = max_detect * clip((zero_range - d) / (zero_range - full_range), 0, 1); "
                  "d = camera-to-phone distance (m)",
-        "count_model_form": "count = round(X), ln X ~ Normal(ln(k * d^-alpha), sigma^2); "
-                            "maximum likelihood over all samples; provisional (D-030)",
+        "count_model_form": "hurdle (D-031): P(count = 0 | d) = 1 / (1 + exp(-(a + b d))) "
+                            "(zero_logit); count >= 1: count = round(X), ln X ~ "
+                            "Normal(ln(k * d^-alpha), sigma^2) given X >= 0.5; maximum "
+                            "likelihood (zero part on all samples, positive part on "
+                            "count >= 1); provisional (D-030, D-031). lognormal_only: "
+                            "D-030's single log-normal fit, for comparison",
         "threshold_handling": "hit rate marginalised over the per-run red-pixel threshold "
                               "(uniform integer on detector.threshold_range); provisional (D-024)",
         "command": extra.get("command", " ".join(
@@ -1031,14 +1120,19 @@ def main(argv=None):
         print(f"{p['key']:<15} {p['full_range']:5.2f}  {p['zero_range']:5.2f}  {p['max_detect']:.2f}"
               f"  ({p['fitted_max_detect']:.2f})        {q['rmse_bins']:.3f}      "
               f"{q['max_abs_bin_error']:.3f} @ {q['max_abs_bin_error_at_m']:g} m   {q['linear_form_ok']}")
-    print("\ncount model (D-030)   k       alpha   sigma   nll/sample  max|zero err|  max|ln med ratio|")
+    print("\ncount model (D-030/D-031)  k     alpha   sigma   zero a   zero b  d50   "
+          "nll/sample (log-normal only)  max|zero err|  max|ln med ratio| 5-300px")
     for p in params["conditions"]:
         m = p["count_model"]
         f = m["fit"]
+        z = m["zero_logit"]
+        d50 = "  -  " if z["d50_m"] is None else f"{z['d50_m']:5.2f}"
+        r5 = f["max_abs_log_median_ratio_5_300px"]
         print(f"{p['key']:<15} {m['k']:9.1f}  {m['alpha']:6.3f}  {m['sigma']:6.3f}  "
-              f"{m['neg_log_lik_per_sample']:8.3f}    {f['max_abs_zero_frac_error']:.3f} @ "
-              f"{f['max_abs_zero_frac_error_at_m']:g} m   {f['max_abs_log_median_ratio']:.2f} @ "
-              f"{f['max_abs_log_median_ratio_at_m']:g} m")
+              f"{z['a']:8.2f} {z['b']:6.2f} {d50}  {m['neg_log_lik_per_sample']:7.3f} "
+              f"({m['lognormal_only']['neg_log_lik_per_sample']:7.3f})       "
+              f"{f['max_abs_zero_frac_error']:.3f} @ {f['max_abs_zero_frac_error_at_m']:g} m   "
+              f"{'-' if r5 is None else f'{r5:.2f}'}")
     print(f"wrote {json_path} and {os.path.join(args.out_dir, PLOT_PNG)} "
           f"({time.time() - t_start:.0f} s)", flush=True)
 

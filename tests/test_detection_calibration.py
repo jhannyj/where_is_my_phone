@@ -219,7 +219,7 @@ def _count_bins(rows, key):
 
 def test_count_models_follow_the_measured_counts(counts, by_key):
     """D-030 sanity check of the count models against the CSV. Clear air:
-    the power law fits tightly (median within 15 % at every distance, no
+    the power law fits tightly (median within 20 % at every distance, no
     zero counts, exponent near the measured log-log slope 2.4). Smoke levels:
     where every sample still shows the phone (and below 1.5 m) the model's
     P(count = 0) is small, so a zero count near the robot is still strong
@@ -232,7 +232,9 @@ def test_count_models_follow_the_measured_counts(counts, by_key):
         sel = d == lv
         assert np.all(n[sel] > 0)
         assert float(m.pmf(0, lv)) < 1e-6
-        assert abs(np.log((np.median(n[sel]) + 0.5) / (m.median(lv) + 0.5))) <= np.log(1.15)
+        # 20 %: was 15 % before D-031's re-calibration added the 42 close
+        # samples the near-clip artefact had rejected (worst now 17 % at 1 m).
+        assert abs(np.log((np.median(n[sel]) + 0.5) / (m.median(lv) + 0.5))) <= np.log(1.20)
     for c in _smoke_entries(by_key)[1:]:
         m = nbv.count_model(smoke=c["smoke"])
         d, n, levels = _count_bins(rows, c["key"])
@@ -243,17 +245,13 @@ def test_count_models_follow_the_measured_counts(counts, by_key):
                 assert p <= 0.15, (c["key"], lv, p)
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "D-030 measurement (2026-12-04): under D-029 haze the red-pixel count does "
-    "not follow one power law k d^-alpha: the phone's darker pixels leave the "
-    "red mask at about density x distance = 0.56 and its brightest ones at about "
-    "1.6, so counts fall in two steps and then stop. The fitted power law with a "
-    "wide log-normal spread is off by up to a factor 6 in the median count (in "
-    "the 5-300 px range) and by up to 0.55-0.78 in P(count = 0) "
-    "(data/calibration/count_model.png). Strict: if a "
-    "count model fits every smoke level this closely, remove the xfail and "
-    "update D-030."))
 def test_count_models_fit_every_smoke_level_closely(counts, by_key):
+    """D-030 / D-031: the count model fits every smoke level: P(count = 0)
+    within 0.2 of the measured zero fraction at every distance, and the
+    median count within a factor 2 where it is 5-300 px. Was a strict xfail
+    with D-030's single log-normal (off by up to 0.55-0.78 in P(0) and a
+    factor 6 in the median under haze); passes with the D-031 hurdle form
+    (logistic P(0 | d), log-normal for n >= 1)."""
     rows, _ = counts
     for c in _smoke_entries(by_key)[1:]:
         m = nbv.count_model(smoke=c["smoke"])
@@ -265,6 +263,30 @@ def test_count_models_fit_every_smoke_level_closely(counts, by_key):
             if 5 <= med <= 300:
                 assert abs(np.log((med + 0.5) / (m.median(lv) + 0.5))) <= np.log(2.0), (
                     c["key"], lv)
+
+
+def test_hurdle_zero_term_matches_the_csv_per_smoke_level(counts, by_key):
+    """D-031: the fitted P(count = 0 | d) (logistic, 2 numbers per
+    condition) follows the measured fraction of zero counts at every
+    calibration distance, for clear air and every smoke level; it never
+    falls with distance; and the hurdle fits the counts better (higher
+    likelihood) than D-030's single log-normal wherever zeros occur."""
+    rows, _ = counts
+    for c in _smoke_entries(by_key):
+        m = nbv.count_model(smoke=c["smoke"])
+        assert m.hurdle, c["key"]
+        assert c["count_model"]["zero_logit"]["b"] >= 0
+        d, n, levels = _count_bins(rows, c["key"])
+        p0 = np.array([float(m.p_zero(lv)) for lv in levels])
+        zero_frac = np.array([np.mean(n[d == lv] == 0) for lv in levels])
+        assert np.max(np.abs(p0 - zero_frac)) <= 0.10, (c["key"], np.round(p0 - zero_frac, 3))
+        assert np.all(np.diff(p0) >= -1e-12)
+        if np.any(n == 0):
+            assert (c["count_model"]["neg_log_lik_per_sample"]
+                    < c["count_model"]["lognormal_only"]["neg_log_lik_per_sample"])
+    # Clear air never gave 0 px, so a blank clear-air look is strong evidence
+    # out to 5 m (as with D-030's model).
+    assert float(nbv.count_model().p_zero(5.0)) < 1e-6
 
 
 def test_csv_covers_both_surfaces_distances_bearings_and_yaws(counts, calibration):
@@ -313,6 +335,10 @@ def test_refitting_the_saved_counts_reproduces_the_saved_parameters(counts, cali
         for p in ("k", "alpha", "sigma"):
             assert c["count_model"][p] == pytest.approx(
                 saved[c["key"]]["count_model"][p], rel=1e-3), (c["key"], p)
+        for p in ("a", "b"):
+            assert c["count_model"]["zero_logit"][p] == pytest.approx(
+                saved[c["key"]]["count_model"]["zero_logit"][p], rel=1e-3, abs=1e-3), (
+                c["key"], p)
 
 
 # ------------------------------------------------------------ fitting helpers

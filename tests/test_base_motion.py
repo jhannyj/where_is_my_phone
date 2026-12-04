@@ -89,7 +89,7 @@ def _plan_phases(ps, planner, rng, start_yaw_offset):
     """Plan the base motions of a fetch run like the pipelines do: search
     moves with step_toward, then the drive to an inspection pose and on to a
     parking pose, both written with wrapped yaw (candidate_bases)."""
-    from wimp.visual_fetch import step_toward
+    from wimp.search_loop import step_toward
 
     q = ps.default_base_q()
     q[2] += start_yaw_offset  # as if the search had already wound up the yaw
@@ -226,3 +226,27 @@ def test_car_planner_fails_cleanly_when_time_budget_runs_out(planning_scene):
     assert planner.plan(start, goal, seed=0) is None
     assert time.monotonic() - t0 < 1.0
     assert "budget" in planner.last_failure and "used up" in planner.last_failure
+
+
+def test_step_toward_escapes_a_pose_where_the_base_cannot_turn(planning_scene):
+    """D-031 batch bug: next to the north wall at (-0.77, 4.64, 0.06) the
+    base cannot turn in place, so every direct candidate move fails; the
+    80-iteration RRT fallback then found nothing, reachable views were
+    banned as unreachable, and vision-only smoke 0.6 seeds 0/3/4 never moved
+    again. The fallback must find the drive-out-then-turn motion."""
+    from wimp.search_loop import step_toward
+
+    ps = planning_scene
+    planner = BasePlanner(ps)
+    q = np.array([-0.770741, 4.641504, 0.063147])
+    stow = ps.arm_stow()
+    assert ps.is_free(ps.full_q(q_base=q, q_arm=stow))
+    assert not ps.is_free(ps.full_q(q_base=np.array([q[0], q[1], -np.pi / 2]), q_arm=stow))
+    reached = 0
+    for goal in ([1.5, 2.0, -np.pi / 2], [1.0, 2.0, -np.pi / 4], [0.0, 4.0, -np.pi / 4]):
+        plan = step_toward(ps, planner, q, np.array(goal), np.random.default_rng(0))
+        if plan is not None:
+            reached += 1
+            assert np.allclose(plan.path[0], q)
+            assert ps.all_free([ps.full_q(q_base=p, q_arm=stow) for p in plan.path])
+    assert reached == 3

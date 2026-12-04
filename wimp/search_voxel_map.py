@@ -67,6 +67,18 @@ RAY_TARGET_LIFT = SEARCH_VOXEL_SIZE
 # view by more than 10 cm in front of the cell counts as hiding it.
 OBSERVED_DEPTH_TOL = 0.10
 
+# Provisional (D-031): a cell counts as reached ("looked at") if ANY pixel in
+# an OBSERVED_WINDOW_PX x OBSERVED_WINDOW_PX window centred on its projection
+# (clipped to the image) has a depth return at least the cell's depth minus
+# OBSERVED_DEPTH_TOL. With smoke (D-029) every depth return drops out on its
+# own (probability 1 - t), so with the single pixel of D-023 a dropped pixel
+# made its cell "not looked at" even though the colour image saw it; with 9
+# pixels all must drop out (e.g. smoke 0.9 at 1.5 m: 26 % -> 93 % of cells
+# reached). Cost: at an occluding edge a cell up to one pixel behind the edge
+# counts as reached (one pixel is 1-2.5 cm at 1-2.5 m). Alternatives: 5 x 5
+# (more robust to dropouts, more edge leakage); 1 (D-023's single pixel).
+OBSERVED_WINDOW_PX = 3
+
 # Provisional (D-023): one depth return makes a voxel occupied for occlusion
 # (VoxelMap's collision default is 2). Rendered depth is noise-free and a
 # voxel is seen only once or twice during a search; with 2, furniture seen
@@ -133,15 +145,21 @@ def depth_to_points(depth, X_WC: RigidTransform, info: CameraInfo,
 
 
 def cells_reached_by_depth(depth, X_WC: RigidTransform, info: CameraInfo,
-                           cells, tol: float = OBSERVED_DEPTH_TOL) -> np.ndarray:
+                           cells, tol: float = OBSERVED_DEPTH_TOL,
+                           window: int = OBSERVED_WINDOW_PX) -> np.ndarray:
     """(C,) bool: did this depth image reach each cell (observed visibility)?
 
     A cell is reached if it projects inside the image, in front of the
-    camera, and the rendered ray through its pixel did not stop more than
-    ``tol`` in front of it. Pixels beyond the depth range (inf) pass; pixels
-    too close (0) or invalid (NaN) do not (provisional, D-023: the planning
-    model's range is the camera's 5 m, so a cell it counts is within range).
+    camera, and for at least one pixel in the ``window`` x ``window`` window
+    around its projection (D-031; clipped to the image) the rendered ray did
+    not stop more than ``tol`` in front of the cell. Pixels beyond the depth
+    range (inf) pass; pixels too close (0) or invalid (NaN, e.g. a smoke
+    dropout) do not (provisional, D-023: the planning model's range is the
+    camera's 5 m, so a cell it counts is within range). ``window=1`` is
+    D-023's single-pixel test.
     """
+    if window < 1 or window % 2 == 0:
+        raise ValueError("window must be a positive odd number of pixels")
     depth = _depth_plane(depth)
     cells = np.asarray(cells, dtype=float).reshape((-1, 3))
     X_CW = X_WC.inverse()
@@ -156,10 +174,20 @@ def cells_reached_by_depth(depth, X_WC: RigidTransform, info: CameraInfo,
     u[front] = info.focal_x() * p_C[front, 0] / z[front] + info.center_x()
     v[front] = info.focal_y() * p_C[front, 1] / z[front] + info.center_y()
     ui, vi = np.rint(u).astype(int), np.rint(v).astype(int)
-    in_image = front & (ui >= 0) & (ui < depth.shape[1]) & (vi >= 0) & (vi < depth.shape[0])
-    measured = depth[vi[in_image], ui[in_image]]
-    with np.errstate(invalid="ignore"):
-        reached[in_image] = measured >= z[in_image] - tol
+    h, w = depth.shape
+    in_image = front & (ui >= 0) & (ui < w) & (vi >= 0) & (vi < h)
+    ui, vi, zc = ui[in_image], vi[in_image], z[in_image] - tol
+    hit = np.zeros(len(ui), dtype=bool)
+    half = window // 2
+    for dv in range(-half, half + 1):
+        for du in range(-half, half + 1):
+            uu, vv = ui + du, vi + dv
+            inside = (uu >= 0) & (uu < w) & (vv >= 0) & (vv < h)
+            measured = np.full(len(ui), np.nan)
+            measured[inside] = depth[vv[inside], uu[inside]]
+            with np.errstate(invalid="ignore"):
+                hit |= measured >= zc
+    reached[in_image] = hit
     return reached
 
 

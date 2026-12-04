@@ -11,10 +11,14 @@ from typing import Optional
 import numpy as np
 from pydrake.all import (
     BodyIndex,
+    JointIndex,
+    Quaternion,
+    QuaternionFloatingJoint,
     RigidTransform,
     RobotDiagramBuilder,
     SceneGraphCollisionChecker,
 )
+from pydrake.planning import LinearDistanceAndInterpolationProvider
 
 from wimp import scene
 
@@ -26,6 +30,39 @@ GRIPPER_ENV_PADDING = 0.002
 EDGE_RESOLUTION = 0.05
 
 
+def stabilize_default_quaternions(plant, max_rounds: int = 5) -> int:
+    """Make every floating body's default quaternion one that the collision
+    checker's interpolation reproduces bit for bit. Call after the plant is
+    finalized and before building a SceneGraphCollisionChecker on it.
+
+    Why (implementation bug found in D-031's batch): the checker's
+    constructor demands that interpolating the default configuration with
+    itself returns it exactly (``collision_checker.cc``: 'test_interpolated_q
+    == default_q', a DRAKE_DEMAND that aborts the process). The quaternion
+    of a floating body is re-normalised by that interpolation, and for about
+    1 % of rotations (measured: 22 of 2,000 random yaws on the table)
+    normalising the quaternion Drake derives from the default pose changes
+    its last bit. The phone's estimated pose in Phase 2 (GripperChecker) is
+    such an arbitrary rotation. Replacing the default quaternion by its own
+    re-normalised value (a change of ~1e-16) makes it a fixed point.
+    Returns the number of joints changed."""
+    provider = LinearDistanceAndInterpolationProvider(plant)
+    floating = [plant.get_joint(JointIndex(i)) for i in range(plant.num_joints())]
+    floating = [j for j in floating if j.type_name() == QuaternionFloatingJoint.kTypeName]
+    changed = 0
+    for _ in range(max_rounds):
+        q = plant.GetPositions(plant.CreateDefaultContext())
+        q_interp = provider.InterpolateBetweenConfigurations(q, q, 0.0)
+        if np.array_equal(q, q_interp):
+            return changed
+        for joint in floating:
+            s = joint.position_start()
+            if not np.array_equal(q[s:s + 4], q_interp[s:s + 4]):
+                joint.set_default_quaternion(Quaternion(q_interp[s:s + 4]))
+                changed += 1
+    raise RuntimeError("default floating-body quaternions are not interpolation-stable")
+
+
 class PlanningScene:
     def __init__(self, scene_file: str = scene.SCENE_FILE, phone_pose=None):
         builder = RobotDiagramBuilder(time_step=0.0)
@@ -33,6 +70,7 @@ class PlanningScene:
         self.diagram = builder.Build()
         self.plant = self.diagram.plant()
         self.idx = scene.robot_indices(self.plant)
+        stabilize_default_quaternions(self.plant)
 
         robot_instances = scene.robot_instances(self.plant)
         self.checker = SceneGraphCollisionChecker(

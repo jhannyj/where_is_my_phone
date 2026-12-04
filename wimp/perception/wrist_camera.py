@@ -12,7 +12,6 @@ from pydrake.all import (
     MakeRenderEngineVtk,
     Parser,
     RenderCameraCore,
-    RenderEngineVtkParams,
     RgbdSensor,
     RigidTransform,
     RotationMatrix,
@@ -27,11 +26,13 @@ from wimp.adding_noise.smoke import (
     ray_length_factor,
     smoke_rng,
 )
-from wimp.NBV_Selection import FAR, FOV_Y, IMG_H, IMG_W, red_mask
+from wimp.NBV_Selection import FAR, FOV_Y, IMG_H, IMG_W
 from wimp.perception.zed_detector import (
-    RED_DOMINANCE_RATIO,
-    RED_MIN_INTENSITY,
+    MIN_RED_DEPTH,
+    RENDER_PARAMS,
     X_OPTICAL_FROM_CAMERA,
+    hide_gripper_from_renderers,
+    red_pixels_to_world,
 )
 
 
@@ -40,7 +41,11 @@ class WristRgbdCamera:
 
     ``smoke`` (D-029) hazes the frame by distance and drops depth returns,
     with dropouts drawn from the run's ``seed``; ``blur`` (E-9) is applied
-    after the haze.
+    after the haze. The gripper the camera sits in is not rendered (D-031:
+    the near clip cut its fingers open, see
+    zed_detector.hide_gripper_from_renderers); the base and arm are.
+    ``render_gripper=True`` restores the earlier renders for diagnostics and
+    tests only.
     """
 
     def __init__(
@@ -49,6 +54,7 @@ class WristRgbdCamera:
         blur: RgbdBlurConfig = RgbdBlurConfig(),
         smoke=None,
         seed: int = 0,
+        render_gripper: bool = False,
     ):
         self.blur = blur
         self.smoke = as_smoke(smoke)
@@ -58,9 +64,11 @@ class WristRgbdCamera:
         parser = Parser(plant)
         scene.load_scene(parser, phone_pose=phone_pose)
         plant.Finalize()
+        if not render_gripper:
+            hide_gripper_from_renderers(plant, scene_graph)
 
         scene_graph.AddRenderer(
-            "wrist_rgbd_renderer", MakeRenderEngineVtk(RenderEngineVtkParams())
+            "wrist_rgbd_renderer", MakeRenderEngineVtk(RENDER_PARAMS)
         )
         self.info = CameraInfo(width=IMG_W, height=IMG_H, fov_y=FOV_Y)
         self.ray_factor = ray_length_factor(self.info)
@@ -97,6 +105,7 @@ class WristRgbdCamera:
         self.q_template = plant.GetPositions(self.plant_context).copy()
         camera_instance = plant.GetModelInstanceByName(scene.CAMERA_INSTANCE)
         self.camera_body = plant.GetBodyByName("camera_body", camera_instance)
+        self.last_red_too_close = 0   # red pixels the D-031 safety net dropped
 
     def capture(self, q_base: np.ndarray, q_arm: np.ndarray):
         """Return the RGB frame, depth frame, and world-frame camera pose."""
@@ -128,29 +137,15 @@ class WristRgbdCamera:
     def red_points_world(
         self, q_base: np.ndarray, q_arm: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Return masked, valid-depth points in world coordinates and the mask."""
+        """Return masked, valid-depth points in world coordinates and the
+        mask (depth in [MIN_RED_DEPTH, FAR); D-031 safety net)."""
         color, depth, X_WCamera = self.capture(q_base, q_arm)
-        if depth.ndim == 3 and depth.shape[2] == 1:
-            depth = depth[:, :, 0]
-        if color.shape[:2] != depth.shape:
-            raise RuntimeError(
-                f"RGB/depth shape mismatch: {color.shape[:2]} vs {depth.shape}"
-            )
-
-        mask = red_mask(color, RED_MIN_INTENSITY, RED_DOMINANCE_RATIO)
-        mask &= np.isfinite(depth) & (depth > 0.1) & (depth < FAR)
-        v, u = np.nonzero(mask)
-        if len(u) == 0:
-            return np.empty((0, 3)), mask
-
-        z = depth[v, u]
-        x = (u - self.info.center_x()) * z / self.info.focal_x()
-        y = (v - self.info.center_y()) * z / self.info.focal_y()
-        points_camera = np.column_stack((x, y, z))
-        points_world = (
-            X_WCamera.rotation().multiply(points_camera.T).T
-            + X_WCamera.translation()
-        )
+        points_world, mask, dropped = red_pixels_to_world(
+            color, depth, X_WCamera, self.info, FAR)
+        self.last_red_too_close = dropped
+        if dropped:
+            print(f"WARNING: wrist camera: dropped {dropped} red pixels with depth "
+                  f"< {MIN_RED_DEPTH} m (not the phone; D-031 safety net)", flush=True)
         return points_world, mask
 
 

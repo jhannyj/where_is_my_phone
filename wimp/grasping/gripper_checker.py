@@ -19,7 +19,7 @@ from pydrake.all import (
 )
 
 from wimp import scene
-from wimp.planning.planning_scene import GRIPPER_ENV_PADDING
+from wimp.planning.planning_scene import GRIPPER_ENV_PADDING, stabilize_default_quaternions
 
 WSG_URL = "package://drake_models/wsg_50_description/sdf/schunk_wsg_50_with_tip.sdf"
 
@@ -43,6 +43,9 @@ class GripperChecker:
         self.diagram = builder.Build()
         self.plant = plant
         self.body = plant.GetBodyByName("body", wsg)
+        # The phone's (estimated) pose is an arbitrary rotation: without this
+        # about 1 % of poses abort the checker's constructor (D-031 batch).
+        stabilize_default_quaternions(plant)
         self.checker = SceneGraphCollisionChecker(
             model=self.diagram,
             robot_model_instances=[wsg],

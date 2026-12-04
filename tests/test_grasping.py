@@ -259,3 +259,74 @@ def test_choose_base_returns_reachable_collision_free_grasp(phone_scene, phone_p
 def test_plan_grasp_from_far_base_returns_none(phone_scene, phone_grasps, checker):
     grasps = checker.filter(phone_grasps)
     assert plan_grasp_from_base(phone_scene, START, grasps) is None  # 6 m away
+
+
+# ------------------------------------- checker construction (D-031 batch bug)
+def _room_plant_with_phone(X_WP):
+    import os
+
+    from pydrake.all import LoadModelDirectives, ProcessModelDirectives, RobotDiagramBuilder
+
+    builder = RobotDiagramBuilder(time_step=0.0)
+    parser, plant = builder.parser(), builder.plant()
+    scene.add_packages(parser)
+    room = os.path.join(scene.REPO_ROOT, "living_room_scene", "living_room_scene.dmd.yaml")
+    ProcessModelDirectives(LoadModelDirectives(room), plant, parser)
+    plant.SetDefaultFloatingBaseBodyPose(plant.GetBodyByName("phone_link"), X_WP)
+    diagram = builder.Build()
+    return diagram.plant()
+
+
+def _interpolation_reproduces_default(plant):
+    from pydrake.planning import LinearDistanceAndInterpolationProvider
+
+    q = plant.GetPositions(plant.CreateDefaultContext())
+    q_i = LinearDistanceAndInterpolationProvider(plant).InterpolateBetweenConfigurations(q, q, 0.0)
+    return np.array_equal(q, q_i)
+
+
+@pytest.fixture(scope="module")
+def unstable_phone_pose():
+    """A phone pose on the table whose default quaternion the collision
+    checker's interpolation does not reproduce bit for bit (about 1 % of
+    yaws). Before the fix, building a checker with it aborted the process."""
+    for yaw in np.arange(0.0, 360.0, 0.37):
+        yaw = float(yaw)
+        if not _interpolation_reproduces_default(
+                _room_plant_with_phone(scene.phone_on_table(2.85, -0.3, yaw))):
+            return yaw
+    pytest.fail("no interpolation-unstable phone yaw found")
+
+
+def test_stabilized_default_quaternions_survive_the_checkers_interpolation(
+        unstable_phone_pose):
+    from wimp.planning.planning_scene import stabilize_default_quaternions
+
+    X_WP = scene.phone_on_table(2.85, -0.3, unstable_phone_pose)
+    plant = _room_plant_with_phone(X_WP)
+    assert stabilize_default_quaternions(plant) == 1
+    assert _interpolation_reproduces_default(plant)
+    assert stabilize_default_quaternions(plant) == 0
+    phone = plant.GetBodyByName("phone_link")
+    X = plant.EvalBodyPoseInWorld(plant.CreateDefaultContext(), phone)
+    assert X.IsNearlyEqualTo(X_WP, 1e-12)
+
+
+def test_checkers_build_for_an_interpolation_unstable_phone_pose(unstable_phone_pose):
+    """The D-031 batch crash (visual_fetch, smoke 0, seed 1): GripperChecker
+    with the estimated phone pose aborted in SceneGraphCollisionChecker
+    ('test_interpolated_q(index) == default_q(index)'). Run in a subprocess,
+    since a regression aborts the interpreter instead of raising."""
+    import subprocess
+    import sys
+
+    code = (
+        "from wimp import scene\n"
+        "from wimp.grasping.gripper_checker import GripperChecker\n"
+        "from wimp.planning.planning_scene import PlanningScene\n"
+        f"X = scene.phone_on_table(2.85, -0.3, {unstable_phone_pose!r})\n"
+        "GripperChecker(X)\nPlanningScene(phone_pose=X)\nprint('built')\n"
+    )
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                         cwd=scene.REPO_ROOT, timeout=300)
+    assert out.returncode == 0 and "built" in out.stdout, out.stderr[-2000:]
