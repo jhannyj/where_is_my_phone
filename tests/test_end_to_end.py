@@ -15,12 +15,15 @@ automatically; see test_nbv_selection.py::
 test_stale_or_legacy_nbv_cache_is_rebuilt_not_used.
 """
 
+import json
 import os
 import subprocess
 import sys
 import time
 
 import pytest
+
+from wimp.planning.base_planner import V_MAX, W_MAX
 
 from test_trial_metrics_contract import check_trial_metrics
 
@@ -38,6 +41,12 @@ TIMEOUT_S = 1200
 # seed 27 hangs in Phase 2 car-planner inspection planning (K-3), seed 1
 # sees the phone at 49-56 px against a 58 px threshold and runs out of
 # search steps. Not re-picked yet; see the D-023 report.
+# Since D-028 (2026-12-03) every case runs the skid-steer base planner (the
+# new default); seeds unchanged. "visual_skid_steer" now passes the
+# --skid-steer no-op alias, so it also checks that old commands still run.
+# With D-028 and the K-2/K-3 fixes all four cases pass again (2026-12-03:
+# 29-43 s wall each); seed 1 of "audio_visual_other_pose" now detects in 5
+# views, as the skid-steer search reaches different poses.
 CASES = {
     "visual": ("wimp.visual_fetch", 27, (2.85, -0.3, 20.0), []),
     "visual_skid_steer": ("wimp.visual_fetch", 23, (2.85, -0.3, 20.0), ["--skid-steer"]),
@@ -73,6 +82,14 @@ def test_fetch_succeeds(case, tmp_path):
     assert metrics["success"] is True, f"{case} did not lift the phone:\n{tail}"
     assert "SUCCESS" in proc.stdout
     assert html.exists() and html.stat().st_size > 10_000
+    # K-2: the whole executed base reference is continuous and within the
+    # base speed limits (V_MAX, W_MAX), for the search and for the full run.
+    motion = [json.loads(l[len("BASE_MOTION "):]) for l in proc.stdout.splitlines()
+              if l.startswith("BASE_MOTION ")]
+    assert {m["phase"] for m in motion} == {"search", "all"}, tail
+    for m in motion:
+        assert m["ok"] is True, f"{case} {m}"
+        assert m["max_w"] <= W_MAX * 1.01 and m["max_v"] <= V_MAX * 1.01, m
     print(f"{case}: {wall:.0f} s wall, metrics {metrics}")
 
 
@@ -94,18 +111,14 @@ print("INSPECTION_PLAN", plan is not None, round(time.time() - t, 1))
 
 
 @pytest.mark.slow
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "PERF BUG: find_inspection_plan with CarBasePlanner from (2.8, -1.6, pi/2) "
-        "to a phone at (2.7, 0.2) runs for minutes (> 8 min observed); with the "
-        "skid-steer BasePlanner it takes 0.5 s. CarBasePlanner.plan (5000 "
-        "RRT iterations, brute-force Reeds-Shepp nearest neighbour in Python, "
-        "seed-dependent) has no time budget; several audio_visual_fetch runs "
-        "hit run_trials' 900 s timeout in this phase"
-    ),
-)
 def test_car_inspection_planning_returns_within_time_budget():
+    """K-3 (fixed 2026-12-03, formerly a strict xfail): find_inspection_plan
+    with CarBasePlanner from (2.8, -1.6, pi/2) to a phone at (2.7, 0.2) ran
+    for minutes (> 8 min observed). Cause: RRT-Connect's CONNECT loop never
+    ended, because with the incomplete Reeds-Shepp steering a step toward the
+    target can leave the robot *farther* from it. CONNECT now stops when a
+    step makes no progress, and the car planner has per-query and per-run
+    time budgets. Now ~4 s, with a plan."""
     env = dict(os.environ)
     try:
         proc = subprocess.run([sys.executable, "-c", _CAR_PROBE], cwd=REPO_ROOT, env=env,

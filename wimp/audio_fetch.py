@@ -5,7 +5,7 @@
 
     python -m wimp.audio_fetch --wait
     python -m wimp.audio_fetch --phone 2.7 0.2 135 --wait
-    python -m wimp.audio_fetch --skid-steer --wait
+    python -m wimp.audio_fetch --car --wait   # car-like base (default: skid-steer, D-028)
 """
 
 import argparse
@@ -59,8 +59,14 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--steps", type=int, default=12, help="max audio search steps")
-    ap.add_argument("--skid-steer", action="store_true", help="use skid-steer instead of Reeds-Shepp car")
-    ap.add_argument("--radius", type=float, default=0.6, help="car turning radius (m)")
+    ap.add_argument("--car", action="store_true",
+                    help="car-like Reeds-Shepp base planner (D-022) instead of the "
+                         "default skid-steer planner (D-015, default since D-028)")
+    ap.add_argument("--radius", type=float, default=0.6,
+                    help="car turning radius (m), used with --car")
+    ap.add_argument("--skid-steer", action="store_true",
+                    help="no effect: skid-steer is the default (D-028); kept so old "
+                         "commands still work")
     ap.add_argument("--phone", type=float, nargs=3, metavar=("X", "Y", "YAW_DEG"),
                     help="override phone pose on the coffee table")
     ap.add_argument("--html", default=os.path.join(scene.REPO_ROOT, "outputs", "audio_fetch.html"))
@@ -75,9 +81,7 @@ def main():
 
     ps = PlanningScene(phone_pose=RigidTransform([0.0, 0.0, -10.0]))
     planner = (
-        BasePlanner(ps)
-        if args.skid_steer
-        else CarBasePlanner(ps, turning_radius=args.radius)
+        CarBasePlanner(ps, turning_radius=args.radius) if args.car else BasePlanner(ps)
     )
     belief = AudioBelief3D(half_extent=scene.ROOM_HALF_EXTENT)
 
@@ -230,7 +234,7 @@ def main():
     lift = diff_ik_line(ps, grasp_plan.q_base, q_at_grasp, X_lift, 2.5)
 
     # --- Phase 3: Assemble full timeline & simulate -------------------------
-    drive_traj = sim.concat(base_trajs)
+    drive_traj = sim.concat_base(base_trajs)
     T_drive = drive_traj.end_time()
     T_close, T_settle = 1.5, 1.5
 

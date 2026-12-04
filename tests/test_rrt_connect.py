@@ -4,6 +4,7 @@
 """
 
 import os
+import time
 import sys
 
 import numpy as np
@@ -142,3 +143,44 @@ if __name__ == "__main__":
     test_finds_path_through_gap_and_shortcut_helps()
     test_straight_line_when_free()
     print("ok")
+
+
+def test_time_budget_stops_search_and_flags_timeout():
+    """K-3: with a time budget the search gives up cleanly (path None,
+    timed_out True) instead of running all max_iterations."""
+    res = rrt_connect(np.array([0.1, 0.1]), np.array([0.9, 0.1]), closed_wall_cspace(),
+                      step=0.05, max_iterations=10**9, rng=np.random.default_rng(0),
+                      time_budget_s=0.05)
+    assert res.path is None and res.timed_out
+    assert 0 < res.iterations < 10**9
+    # Without a budget (default) nothing changes: max_iterations ends it.
+    res = rrt_connect(np.array([0.1, 0.1]), np.array([0.9, 0.1]), closed_wall_cspace(),
+                      step=0.05, max_iterations=50, rng=np.random.default_rng(0))
+    assert res.path is None and not res.timed_out and res.iterations == 50
+
+
+def test_connect_stops_when_steering_makes_no_progress():
+    """K-3: a steering function whose steps do not get closer to the target
+    (here: each step circles around it) used to make CONNECT loop forever.
+    CONNECT now stops when a step makes no progress, so the search ends
+    after max_iterations, well before the time budget."""
+
+    def interpolate(a, b, t):
+        if t >= 1:
+            return np.asarray(b, float)
+        c, s = np.cos(0.1), np.sin(0.1)
+        d = np.asarray(a, float) - b
+        return b + np.array([c * d[0] - s * d[1], s * d[0] + c * d[1]])
+
+    cs = ConfigSpace(
+        sample=lambda rng: rng.uniform(-2, 2, size=2),
+        distance=lambda a, b: float(np.linalg.norm(np.asarray(b) - np.asarray(a))),
+        interpolate=interpolate,
+        is_free=lambda q: True,
+        edge_is_free=lambda a, b: True,
+    )
+    t0 = time.monotonic()
+    res = rrt_connect(np.array([0.0, 0.0]), np.array([1.0, 0.0]), cs, step=0.05,
+                      max_iterations=30, rng=np.random.default_rng(0), time_budget_s=5.0)
+    assert time.monotonic() - t0 < 2.0
+    assert not res.timed_out

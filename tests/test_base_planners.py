@@ -142,3 +142,34 @@ def test_stop_and_go_timing_stops_at_waypoints():
     for t in traj.get_segment_times():
         np.testing.assert_allclose(traj.EvalDerivative(t, 1).ravel(), 0.0, atol=1e-12)
     np.testing.assert_allclose(traj.value(traj.end_time()).ravel(), path[-1])
+
+
+def test_skid_steer_plan_to_current_pose_is_a_short_hold(skid_planner):
+    """The search may pick the view the robot is already at (audio-visual
+    seed 3, first step). Timing a one-waypoint path used to raise; it is a
+    0.1 s hold now, as with the car planner."""
+    for goal in (START, START + np.array([0.0, 0.0, 2 * np.pi])):
+        plan = skid_planner.plan(START, goal, seed=0)
+        assert plan is not None and plan.rrt is None
+        traj = plan.trajectory
+        assert traj.end_time() == pytest.approx(0.1)
+        np.testing.assert_allclose(traj.value(traj.end_time()).ravel(), START, atol=1e-12)
+        assert "Direct" in BasePlanner.describe(plan)
+
+
+def test_skid_steer_uses_direct_motion_when_edge_is_free(skid_planner):
+    """K-1: a turn in place (and any move with a free straight edge) is
+    executed exactly, not via a random RRT detour."""
+    turn = START + np.array([0.0, 0.0, -np.pi / 4])
+    for shortcut_iterations in (10, 200):
+        plan = skid_planner.plan(START, turn, seed=3, max_iterations=80,
+                                 shortcut_iterations=shortcut_iterations)
+        assert plan.rrt is None and len(plan.path) == 2
+        qs = np.array([plan.trajectory.value(t).ravel()
+                       for t in np.linspace(0, plan.trajectory.end_time(), 50)])
+        np.testing.assert_allclose(qs[:, :2], np.tile(START[:2], (50, 1)), atol=1e-12)
+        assert np.ptp(qs[:, 2]) == pytest.approx(np.pi / 4)
+    goal = np.array([-2.0, 0.0, 0.0])
+    plan = skid_planner.plan(START, goal, seed=0)
+    assert plan.rrt is None and "Direct" in BasePlanner.describe(plan)
+    np.testing.assert_allclose(plan.path[-1], goal, atol=1e-12)

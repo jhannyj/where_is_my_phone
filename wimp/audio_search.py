@@ -4,7 +4,7 @@ drive toward it using exploratory parallax, and save a Meshcat replay with the
 
     python -m wimp.audio_search --wait
     python -m wimp.audio_search --phone -2.5 3.0 0.8 --wait
-    python -m wimp.audio_search --skid-steer --wait
+    python -m wimp.audio_search --car --wait   # car-like base (default: skid-steer, D-028)
 """
 
 import argparse
@@ -99,8 +99,14 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--steps", type=int, default=12, help="max listen-and-drive steps")
-    ap.add_argument("--skid-steer", action="store_true", help="use skid-steer instead of Reeds-Shepp car")
-    ap.add_argument("--radius", type=float, default=0.6, help="car turning radius (m)")
+    ap.add_argument("--car", action="store_true",
+                    help="car-like Reeds-Shepp base planner (D-022) instead of the "
+                         "default skid-steer planner (D-015, default since D-028)")
+    ap.add_argument("--radius", type=float, default=0.6,
+                    help="car turning radius (m), used with --car")
+    ap.add_argument("--skid-steer", action="store_true",
+                    help="no effect: skid-steer is the default (D-028); kept so old "
+                         "commands still work")
     ap.add_argument("--phone", type=float, nargs=3, metavar=("X", "Y", "Z"),
                     help="override phone 3D position anywhere in the room")
     ap.add_argument("--html", default=os.path.join(scene.REPO_ROOT, "outputs", "audio_search.html"))
@@ -112,9 +118,7 @@ def main():
 
     ps = PlanningScene(phone_pose=phone_pose)
     planner = (
-        BasePlanner(ps)
-        if args.skid_steer
-        else CarBasePlanner(ps, turning_radius=args.radius)
+        CarBasePlanner(ps, turning_radius=args.radius) if args.car else BasePlanner(ps)
     )
     belief = AudioBelief3D(half_extent=scene.ROOM_HALF_EXTENT)
 
@@ -177,7 +181,7 @@ def main():
         raise SystemExit("No motion planned.")
 
     # Concatenate all drive segments and simulate in Drake
-    base_traj = sim.concat(base_trajs + [sim.hold(q_base, 1.5)])
+    base_traj = sim.concat_base(base_trajs + [sim.hold(q_base, 1.5)])
     T = base_traj.end_time()
 
     meshcat = scene.start_meshcat()

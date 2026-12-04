@@ -56,9 +56,10 @@ def phone_planning_scene(phone_pose):
 
 @pytest.fixture(scope="module")
 def car_planner(phone_planning_scene):
-    # Skid-steer planner on purpose: from SEES_PHONE the car planner needs
-    # minutes to reach the inspection base (see test_end_to_end.py
-    # ::test_car_inspection_planning_returns_within_time_budget), the skid-steer one ~0.5 s.
+    # The skid-steer planner, the fetch demos' default since D-028 (the
+    # fixture name predates that). From SEES_PHONE the car planner used to
+    # need minutes to reach the inspection base (K-3, fixed; see
+    # test_end_to_end.py::test_car_inspection_planning_returns_within_time_budget).
     from wimp.planning.base_planner import BasePlanner
 
     return BasePlanner(phone_planning_scene)

@@ -129,7 +129,14 @@ y in [-0.55, 0.55] (the table top spans x 2.5–3.1, y −0.6–0.6, z = 0.45).
 ```sh
 python -m wimp.visual_fetch --steps 30
 python -m wimp.audio_visual_fetch --steps 15
+python -m wimp.visual_fetch --car --radius 0.6   # car-like base instead of skid-steer
 ```
+
+Both use the skid-steer base planner by default (D-028); `--car` selects the
+Reeds-Shepp car planner (`--skid-steer` is still accepted and does nothing).
+Each run prints `BASE_MOTION` lines (search phase and whole run): total yaw
+turned, distance driven, peak speeds, and `ok` = continuous and within the
+base speed limits.
 
 Each demo keeps its own belief during search. Once the red-pixel threshold is
 reached, NBV stops and the detected red pixels with valid depth estimate a
@@ -257,7 +264,7 @@ Enter in the terminal to quit.
 | Docker: port 7000 already in use | Stop the other Meshcat or container (`docker ps`, then `docker stop <id>`). |
 | `FAILURE` or `no reachable base pose found` | Try another `--seed`, and check that `--phone` is on the table (section 3). Then report it, with the command, to whoever owns that part. |
 | `No module named pytest` | Run `uv pip install pytest` inside your active venv. |
-| `--car` planning is slow or fails to park | A large `--radius` (e.g., `0.8` m) makes tight turns near furniture harder; try `--radius 0.45`–`0.6`. |
+| `--car` planning is slow or fails to park | A large `--radius` (e.g., `0.8` m) makes tight turns near furniture harder; try `--radius 0.45`–`0.6`. Each car query gives up after 10 s (120 s per run in total) and prints `[car planner] ... time budget ...` (K-3). |
 ---
 
 ## 6. Repo map
@@ -269,7 +276,8 @@ Enter in the terminal to quit.
 | `wimp/scene.py` | Loads the scene; robot start pose, arm stow posture. |
 | `wimp/planning/` | `rrt_connect.py` (generic RRT-Connect + shortcutting), `diff_drive.py` (skid-steer turn-drive-turn steering), `reeds_shepp.py` (car-like forward/reverse arc steering), `base_planner.py` (skid-steer base planner), `car_base_planner.py` (Reeds-Shepp base planner), `arm_planner.py`, `planning_scene.py` (shared collision checker). |
 | `wimp/grasping/` | `antipodal.py` (grasp sampling), `gripper_checker.py`, `kinematics.py` (IK, differential IK), `base_placement.py` (where to park). |
-| `wimp/sim.py` | Physics simulation with joint PD control. |
+| `wimp/sim.py` | Physics simulation with joint PD control; `concat_base` joins base trajectories without yaw jumps. |
+| `wimp/visual_fetch.py`, `wimp/audio_visual_fetch.py`, `wimp/fetch_timeline.py` | The two search-and-fetch methods (A: vision only, B: audio + vision) and their shared execution timeline. |
 | `wimp/perception/zed_detector.py` | Rendered RGB red-pixel detector using a virtual stand-in at the NBV camera pose. |
 | `wimp/fetch_phone.py`, `wimp/drive_to_goal.py` | The demos above. |
 | `view_robot.py` | Robot model viewer. |

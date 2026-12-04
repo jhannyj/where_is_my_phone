@@ -15,6 +15,7 @@ Algorithm (see docs/DECISIONS.md D-002):
   relatively open spaces like a room.
 """
 
+import time
 from dataclasses import dataclass, field
 from typing import Callable, List, Optional
 
@@ -69,6 +70,8 @@ class RRTConnectResult:
     iterations: int
     start_tree: _Tree
     goal_tree: _Tree
+    # True if the search stopped because time_budget_s ran out (path is None).
+    timed_out: bool = False
 
 
 _TRAPPED, _ADVANCED, _REACHED = 0, 1, 2
@@ -87,11 +90,29 @@ def _extend(tree: _Tree, q_target: Config, cs: ConfigSpace, step: float):
     return status, tree.add(q_new, i_near)
 
 
-def _connect(tree: _Tree, q_target: Config, cs: ConfigSpace, step: float):
+def _connect(tree: _Tree, q_target: Config, cs: ConfigSpace, step: float,
+             deadline: Optional[float] = None):
+    """Keep extending toward q_target until it is reached or blocked.
+
+    Also stops (without reaching) when a step does not get closer to
+    q_target, or when the deadline passes (K-3). With a consistent steering
+    function every step gets `step` closer, so the progress check never
+    fires; but the car planner's Reeds-Shepp steering only tries some path
+    families, so the distance from a point part-way along a returned path
+    can be *larger* than the remaining path (see the strict xfail in
+    tests/test_reeds_shepp.py), and CONNECT then looped for minutes.
+    """
+    d_prev = np.inf
     while True:
+        if deadline is not None and time.monotonic() > deadline:
+            return _TRAPPED, -1
         status, i = _extend(tree, q_target, cs, step)
         if status != _ADVANCED:
             return status, i
+        d = cs.distance(tree.nodes[i], q_target)
+        if not d < d_prev:
+            return status, i
+        d_prev = d
 
 
 def rrt_connect(
@@ -101,8 +122,14 @@ def rrt_connect(
     step: float = 0.3,
     max_iterations: int = 5000,
     rng: Optional[np.random.Generator] = None,
+    time_budget_s: Optional[float] = None,
 ) -> RRTConnectResult:
+    """Plan from q_start to q_goal. Gives up (path None) after
+    max_iterations, or, if time_budget_s is set, once that much wall-clock
+    time has passed (checked every iteration and every CONNECT step;
+    result.timed_out is then True)."""
     rng = rng if rng is not None else np.random.default_rng()
+    deadline = None if time_budget_s is None else time.monotonic() + time_budget_s
     if not cs.is_free(q_start):
         raise ValueError("start configuration is in collision")
     if not cs.is_free(q_goal):
@@ -114,11 +141,13 @@ def rrt_connect(
     tree_a, tree_b = start_tree, goal_tree
 
     for it in range(1, max_iterations + 1):
+        if deadline is not None and time.monotonic() > deadline:
+            return RRTConnectResult(None, it - 1, start_tree, goal_tree, timed_out=True)
         q_rand = cs.sample(rng)
         status, i_new = _extend(tree_a, q_rand, cs, step)
         if status != _TRAPPED:
             q_new = tree_a.nodes[i_new]
-            status_b, i_b = _connect(tree_b, q_new, cs, step)
+            status_b, i_b = _connect(tree_b, q_new, cs, step, deadline)
             if status_b == _REACHED:
                 half_a = tree_a.path_to_root(i_new)[::-1]  # root_a ... q_new
                 half_b = tree_b.path_to_root(i_b)[1:]  # (skip q_new) ... root_b

@@ -220,6 +220,61 @@ def select_next_viewpoint(b, P, pose, viewpoints, banned=(), voxel_map=None,
     return best, best_chance
 
 
+# D-020 (rule revised 2026-12-03): a candidate view is banned once the robot
+# has actually looked from it, i.e. the pose it reached is within
+# LOOKED_FROM_POS_TOL of the view's position AND within LOOKED_FROM_YAW_TOL of
+# its heading, or once it is unreachable. Before, a view was banned whenever
+# the robot stopped within 0.3 m of it, whatever its heading, so a close-up
+# view the robot passed by facing elsewhere was lost. The two tolerances and
+# MAX_FAILED_ATTEMPTS are provisional, need team confirmation (D-020).
+LOOKED_FROM_POS_TOL = 0.3                  # m (the old ban radius)
+LOOKED_FROM_YAW_TOL = np.pi / N_HEADINGS   # 22.5 deg = half the heading spacing
+MAX_FAILED_ATTEMPTS = 2                    # failed tries to reach a view
+
+
+def views_looked_from(pose, viewpoints, pos_tol=LOOKED_FROM_POS_TOL,
+                      yaw_tol=LOOKED_FROM_YAW_TOL):
+    """Indices of the viewpoints the robot effectively looked from at pose
+    (position within pos_tol and heading within yaw_tol; yaw is wrapped)."""
+    pose = np.asarray(pose, dtype=float)
+    viewpoints = np.asarray(viewpoints, dtype=float).reshape((-1, 3))
+    near = np.linalg.norm(viewpoints[:, :2] - pose[:2], axis=1) < pos_tol
+    facing = np.abs(wrap(viewpoints[:, 2] - pose[2])) < yaw_tol
+    return np.flatnonzero(near & facing)
+
+
+class ViewBans:
+    """Which candidate views the search may no longer choose (D-020).
+
+    Banned: views the robot looked from (views_looked_from the pose it
+    reached), views the planner could not reach (unreachable), and views the
+    robot tried to reach MAX_FAILED_ATTEMPTS times without ending there (a
+    try counts only if the view was within one move of the robot, so a far
+    view is not banned while the robot is still on its way to it).
+    """
+
+    def __init__(self, viewpoints, max_failed_attempts=MAX_FAILED_ATTEMPTS):
+        self.viewpoints = np.asarray(viewpoints, dtype=float).reshape((-1, 3))
+        self.max_failed_attempts = max_failed_attempts
+        self.banned = set()
+        self.failed_attempts = {}
+
+    def unreachable(self, v):
+        self.banned.add(int(v))
+
+    def looked(self, pose, target=None, tried_to_reach=False):
+        """Record a look from pose, after moving toward view `target`.
+        Returns the indices banned because they were looked from."""
+        looked = views_looked_from(pose, self.viewpoints)
+        self.banned.update(int(i) for i in looked)
+        if target is not None and tried_to_reach and int(target) not in self.banned:
+            n = self.failed_attempts.get(int(target), 0) + 1
+            self.failed_attempts[int(target)] = n
+            if n >= self.max_failed_attempts:
+                self.banned.add(int(target))
+        return looked
+
+
 def update_after_miss(b, P, v):
     """Bayesian belief update after looking from viewpoint v and seeing nothing."""
     posterior = b * (1.0 - P[v])

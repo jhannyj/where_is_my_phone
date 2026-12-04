@@ -9,6 +9,7 @@ image that never sees the phone). The search then ends with "did not detect"
 after --steps steps, before any grasp planning.
 """
 
+import json
 import sys
 
 import numpy as np
@@ -16,6 +17,8 @@ import pytest
 from pydrake.all import CameraInfo, RigidTransform, RotationMatrix
 
 from wimp import NBV_Selection as nbv
+from wimp.planning import diff_drive
+from wimp.planning.base_planner import time_parameterize
 from wimp.search_voxel_map import SearchView, SearchVoxelMap
 
 STEPS = 4
@@ -41,21 +44,16 @@ class FakePlanningScene:
         return True
 
 
-class FakeTrajectory:
-    def __init__(self, end):
-        self._end = np.asarray(end, float)
-
-    def value(self, t):
-        return self._end[:, None]
-
-    def end_time(self):
-        return 1.0
-
-
 class FakePlan:
+    """Straight turn-drive-turn motion start -> goal (no collision checks),
+    timed like the real skid-steer planner, so the pipeline's base-motion
+    report runs on a real trajectory."""
+
     def __init__(self, start, goal):
-        self.trajectory = FakeTrajectory(goal)
-        self.path = [np.asarray(start, float), np.asarray(goal, float)]
+        self.path = diff_drive.expand_to_primitives([start, goal])
+        if len(self.path) < 2:  # already there: hold
+            self.path = [np.asarray(start, float)] * 2
+        self.trajectory = time_parameterize(self.path)
 
 
 def fake_step_toward(ps, planner, q_base, goal_pose, rng, step_dist=1.8):
@@ -151,6 +149,12 @@ def _check_map_updated_every_look(out):
     assert [id(v) for v in search_map.integrated] == [id(v) for v in detector.looks]
     assert search_map.n_views == n_looks
     assert search_map.counts()["occupied"] > 0
+    # The search's executed base motion is reported (K-1/K-2) and stays
+    # continuous and within the D-006 speed limits.
+    (line,) = [l for l in out.splitlines() if l.startswith("BASE_MOTION ")]
+    report = json.loads(line[len("BASE_MOTION "):])
+    assert report["phase"] == "search" and report["ok"] is True
+    assert report["distance"] > 0
 
 
 def test_visual_pipeline_updates_map_every_step_without_audio(monkeypatch, capsys, small_nbv):

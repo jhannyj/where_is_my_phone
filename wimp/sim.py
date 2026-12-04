@@ -65,6 +65,41 @@ def concat(segments: Sequence[PiecewisePolynomial]) -> PiecewisePolynomial:
     return out
 
 
+def concat_base(segments: Sequence[PiecewisePolynomial], tol: float = 1e-3) -> PiecewisePolynomial:
+    """concat() for base (x, y, yaw) trajectories, keeping yaw continuous (K-2).
+
+    The yaw joint is continuous, so yaw and yaw + 2 pi k are the same pose,
+    but the yaw PD tracks the number: a segment planned from a pose whose
+    yaw is written differently from where the previous segment ended (e.g.
+    a parking pose with yaw in [-pi, pi] after the search unwound the yaw to
+    -14.9 rad) made the reference jump by 4 pi, and the PD spun the base at
+    up to ~50 rad/s. Each segment is shifted by the multiple of 2 pi that
+    makes it start where the previous one ended. Any other gap larger than
+    tol (m or rad) is a planning bug and raises ValueError.
+    """
+    out = []
+    prev_end = None
+    for seg in segments:
+        start = seg.value(seg.start_time()).ravel()
+        if prev_end is not None:
+            k = np.round((prev_end[2] - start[2]) / (2 * np.pi))
+            if k != 0:
+                offset = np.zeros((len(start), 1))
+                offset[2, 0] = 2 * np.pi * k
+                n = seg.get_number_of_segments() + 1
+                seg = seg + PiecewisePolynomial.ZeroOrderHold(
+                    seg.get_segment_times(), np.tile(offset, (1, n)))
+                start = seg.value(seg.start_time()).ravel()
+            gap = np.abs(start - prev_end)
+            if np.max(gap) > tol:
+                raise ValueError(
+                    f"base trajectory segment starts at {np.round(start, 4)} but the "
+                    f"previous one ends at {np.round(prev_end, 4)}")
+        prev_end = seg.value(seg.end_time()).ravel()
+        out.append(seg)
+    return concat(out)
+
+
 # ---------------------------------------------------------------- diagram
 def build_sim(meshcat, base_traj, arm_traj, gripper_traj, time_step=0.001, phone_pose=None):
     builder = DiagramBuilder()

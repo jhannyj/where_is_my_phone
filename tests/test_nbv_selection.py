@@ -501,3 +501,46 @@ def test_nbv_cache_key_depends_on_model_files(tmp_path, monkeypatch):
     inputs = nbv._nbv_cache_inputs()
     assert os.path.abspath(nbv.__file__) in inputs
     assert any(p.endswith("living_room_scene.dmd.yaml") for p in inputs)
+
+
+# ------------------------------------------------------- view banning (D-020)
+def test_views_looked_from_needs_position_and_heading():
+    vps = np.array([
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, np.pi / 2],
+        [0.5, 0.0, 0.0],
+        [0.2, 0.0, 0.0],
+        [0.0, 0.0, -np.pi],
+    ])
+    assert set(nbv.views_looked_from(np.array([0.05, 0.0, 0.1]), vps)) == {0, 3}
+    assert set(nbv.views_looked_from(np.array([0.05, 0.0, np.pi / 2 + 0.1]), vps)) == {1}
+    # Yaw is compared modulo 2 pi (the executed yaw is unwrapped).
+    assert set(nbv.views_looked_from(np.array([0.05, 0.0, 0.1 - 4 * np.pi]), vps)) == {0, 3}
+    assert set(nbv.views_looked_from(np.array([0.0, 0.0, np.pi - 0.1]), vps)) == {4}
+    # Same position, heading off by more than the tolerance: not looked from.
+    off = nbv.LOOKED_FROM_YAW_TOL + 0.05
+    assert len(nbv.views_looked_from(np.array([0.0, 0.0, off]), vps[:1])) == 0
+
+
+def test_view_bans_only_views_actually_looked_from_or_unreachable():
+    vps = np.array([[1.0, 0.0, 0.0], [1.0, 0.0, np.pi / 2], [3.0, 0.0, 0.0]])
+    bans = nbv.ViewBans(vps)
+    # The robot stopped 0.2 m from view 1 but facing +x: view 1 (facing +y)
+    # was not looked from, so it stays available (the old rule banned it);
+    # view 0 (facing +x) was looked from.
+    looked = bans.looked(np.array([1.2, 0.0, 0.0]), target=1, tried_to_reach=True)
+    assert set(looked) == {0}
+    assert bans.banned == {0}
+    # A second failed try to reach view 1 marks it unreachable.
+    bans.looked(np.array([1.2, 0.1, 0.0]), target=1, tried_to_reach=True)
+    assert bans.banned == {0, 1}
+    # Moving toward a far view (not yet within one move) is not a failed try.
+    bans = nbv.ViewBans(vps)
+    for _ in range(5):
+        bans.looked(np.array([-2.0, 0.0, 0.0]), target=2, tried_to_reach=False)
+    assert bans.banned == set()
+    # Arriving at the view bans it at once; planning failure bans it too.
+    bans.looked(np.array([3.0, 0.0, 2 * np.pi]), target=2, tried_to_reach=True)
+    assert bans.banned == {2}
+    bans.unreachable(0)
+    assert bans.banned == {0, 2}

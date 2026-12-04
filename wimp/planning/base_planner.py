@@ -43,7 +43,7 @@ base_interpolate = diff_drive.interpolate
 class BasePlan:
     raw_path: List[np.ndarray]
     path: List[np.ndarray]  # shortcut, expanded into turn/drive primitives
-    rrt: RRTConnectResult
+    rrt: Optional[RRTConnectResult]  # None if no search was needed
     trajectory: PiecewisePolynomial  # (x, y, yaw) over time
 
 
@@ -75,10 +75,41 @@ class BasePlanner:
         )
 
     def plan(self, q_start, q_goal, seed=None, max_iterations=5000,
-             shortcut_iterations=200, rng=None) -> Optional[BasePlan]:
+             shortcut_iterations=200, rng=None,
+             time_budget_s: Optional[float] = None) -> Optional[BasePlan]:
+        """Plan q_start -> q_goal; None if RRT-Connect finds no path within
+        max_iterations (or time_budget_s seconds, if given). The trajectory
+        starts exactly at q_start; its final yaw equals q_goal's yaw modulo
+        2 pi (yaw stays continuous, so it may differ by a multiple of 2 pi)."""
         rng = rng if rng is not None else np.random.default_rng(seed)
+        q_start, q_goal = np.asarray(q_start, float), np.asarray(q_goal, float)
+        if not self.is_free(q_start):
+            raise ValueError("start configuration is in collision")
+        if not self.is_free(q_goal):
+            raise ValueError("goal configuration is in collision")
+        if base_distance(q_start, q_goal) < 1e-9:
+            # Already there (e.g. the search picks the view the robot is at):
+            # a 0.1 s hold, as the car planner does. Before D-028 made this
+            # planner the default, the expanded path had one waypoint here
+            # and timing it raised.
+            path = [q_start.copy(), q_start.copy()]
+            return BasePlan(raw_path=path, path=path, rrt=None,
+                            trajectory=time_parameterize(path))
+        if self.edge_is_free(q_start, q_goal):
+            # Direct turn-drive-turn motion when it is collision-free, as the
+            # car planner does (K-1, 2026-12-03). Shortcutting would reduce
+            # the RRT path to this anyway, but with few shortcut tries
+            # (step_toward's fallback uses 10) random detours survived: a 45
+            # deg turn in place was executed as 5.5 rad of turning plus
+            # 0.75 m of driving.
+            path = diff_drive.expand_to_primitives([q_start, q_goal])
+            if len(path) < 2:  # equal up to rounding
+                path = [q_start.copy(), q_start.copy()]
+            return BasePlan(raw_path=[q_start, q_goal], path=path, rrt=None,
+                            trajectory=time_parameterize(path))
         res = rrt_connect(np.asarray(q_start, float), np.asarray(q_goal, float),
-                          self.cspace, step=RRT_STEP, max_iterations=max_iterations, rng=rng)
+                          self.cspace, step=RRT_STEP, max_iterations=max_iterations,
+                          rng=rng, time_budget_s=time_budget_s)
         if res.path is None:
             return None
         # Expand each edge into its turn / drive / turn primitives, so the
@@ -90,6 +121,10 @@ class BasePlanner:
 
     @staticmethod
     def describe(plan: BasePlan) -> str:
+        if plan.rrt is None:
+            return (f"Direct turn-drive-turn: length "
+                    f"{path_length(plan.path, base_distance):.2f} | "
+                    f"duration {plan.trajectory.end_time():.1f} s")
         return (
             f"RRT-Connect: {plan.rrt.iterations} iterations, "
             f"{len(plan.rrt.start_tree.nodes) + len(plan.rrt.goal_tree.nodes)} nodes | "
@@ -97,6 +132,43 @@ class BasePlanner:
             f"shortcut path {len(plan.path)} pts, length {path_length(plan.path, base_distance):.2f} | "
             f"duration {plan.trajectory.end_time():.1f} s"
         )
+
+
+def base_motion_report(traj, v_max=V_MAX, w_max=W_MAX, dt=0.01, rel_tol=0.01) -> dict:
+    """Check a base (x, y, yaw) reference trajectory as the simulator will
+    track it (K-2). Samples every dt and measures, from both the analytic
+    derivative and finite differences between samples (the latter catches
+    jumps, which have zero derivative on both sides):
+
+      max_w, max_v   peak |yaw rate| (rad/s) and |planar speed| (m/s)
+      max_jump_yaw, max_jump_xy   largest change between two samples
+      yaw_turned, distance        total |yaw| turned (rad), distance driven (m)
+      ok   True iff max_w <= w_max and max_v <= v_max (within rel_tol), so
+           the trajectory is continuous and within the D-006 limits.
+    """
+    t0, t1 = traj.start_time(), traj.end_time()
+    ts = np.append(np.arange(t0, t1, dt), t1)
+    qs = traj.vector_values(ts).T
+    vel = traj.MakeDerivative(1).vector_values(ts).T
+    dq = np.diff(qs, axis=0)
+    step = np.maximum(np.diff(ts), 1e-12)
+    dyaw = np.abs(dq[:, 2])
+    dxy = np.hypot(dq[:, 0], dq[:, 1])
+    w_fd = dyaw / step if len(step) else np.zeros(1)
+    v_fd = dxy / step if len(step) else np.zeros(1)
+    max_w = float(max(np.max(np.abs(vel[:, 2])), np.max(w_fd, initial=0.0)))
+    max_v = float(max(np.max(np.hypot(vel[:, 0], vel[:, 1])), np.max(v_fd, initial=0.0)))
+    return dict(
+        duration=float(t1 - t0),
+        max_w=max_w,
+        max_v=max_v,
+        t_max_w=float(ts[int(np.argmax(w_fd))]) if len(w_fd) else float(t0),
+        max_jump_yaw=float(np.max(dyaw, initial=0.0)),
+        max_jump_xy=float(np.max(dxy, initial=0.0)),
+        yaw_turned=float(np.sum(dyaw)),
+        distance=float(np.sum(dxy)),
+        ok=bool(max_w <= w_max * (1 + rel_tol) and max_v <= v_max * (1 + rel_tol)),
+    )
 
 
 def stop_and_go_times(path, segment_time) -> np.ndarray:

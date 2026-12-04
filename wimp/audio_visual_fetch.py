@@ -1,11 +1,13 @@
 """End-to-end Audio-Visual NBV Search & Fetch:
 1. Audio (4-mic TDOA) + Visual (NBV camera) jointly update belief over surface cells.
-2. CarBasePlanner drives between selected next-best viewpoints.
+2. The base planner drives between selected next-best viewpoints: skid-steer
+   (D-015, default since D-028) or, with --car, the Reeds-Shepp car planner.
 3. After the red-pixel threshold, use search-view depth to approach, then
    wrist RGB-D to estimate the grasp and lift 15 cm.
 
     python -m wimp.audio_visual_fetch --wait
     python -m wimp.audio_visual_fetch --phone 2.7 0.2 135 --wait
+    python -m wimp.audio_visual_fetch --car --radius 0.6 --wait   # car-like base
 """
 
 import argparse
@@ -27,7 +29,8 @@ from pydrake.all import (
 from wimp import scene, sim
 from wimp.adding_noise.blur import RgbdBlurConfig
 from wimp.grasping.antipodal import PAD_CENTER_Y, pca_top_down_grasps
-from wimp.grasping.base_placement import APPROACH_TIME, choose_base
+from wimp.fetch_timeline import build_fetch_timeline, end_pose
+from wimp.grasping.base_placement import choose_base
 from wimp.grasping.gripper_checker import GripperChecker
 from wimp.grasping.kinematics import diff_ik_line
 from wimp.perception.audio_sensor import AudioEnvironment, MIC_OFFSETS, SPEED_OF_SOUND
@@ -45,12 +48,13 @@ from wimp.perception.wrist_camera import (
     estimate_phone_pose_from_top_surface,
 )
 from wimp.planning.arm_planner import plan_arm_path, time_arm_path
-from wimp.planning.base_planner import BasePlanner
+from wimp.planning.base_planner import BasePlanner, base_motion_report
 from wimp.planning.car_base_planner import CarBasePlanner
 from wimp.planning.planning_scene import PlanningScene
 
 # Update this import path if your NBV file has a different module name
 from wimp.NBV_Selection import (
+    ViewBans,
     apply_audio_likelihood,
     load_or_build_nbv,
     observed_visibility,
@@ -62,6 +66,7 @@ from wimp.search_voxel_map import SearchVoxelMap
 PHONE_SIZE = (0.075, 0.15, 0.015)
 LIFT_HEIGHT = 0.15
 DT = 0.01
+STEP_DIST = 1.8  # m, longest search move toward the chosen view (step_toward)
 SPAWN_DROP_CLEARANCE = 0.01  # 10 mm above surface to avoid initial penetration
 
 
@@ -146,6 +151,24 @@ def step_toward(
         )
     return None
 
+def planner_failure(planner) -> str:
+    """' Last base-planner failure: <reason>' if the planner recorded one."""
+    reason = getattr(planner, "last_failure", None)
+    return f" Last base-planner failure: {reason}" if reason else ""
+
+
+def print_base_motion(phase: str, trajs) -> dict:
+    """Print one BASE_MOTION line: yaw turned, distance driven and peak
+    speeds of the executed base reference (K-1/K-2 checks)."""
+    if not trajs:
+        return {}
+    report = base_motion_report(sim.concat_base(trajs))
+    print("BASE_MOTION " + json.dumps({"phase": phase, **report}), flush=True)
+    if not report["ok"]:
+        print(f"WARNING: base reference ({phase}) exceeds V_MAX / W_MAX", flush=True)
+    return report
+
+
 def draw_surface_belief(meshcat, cells: np.ndarray, b: np.ndarray, path: str, visible: bool = True):
     """Visualize the top surface-cell belief probabilities in Meshcat."""
     b_max = float(np.max(b))
@@ -168,8 +191,14 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--steps", type=int, default=15, help="max NBV search steps")
-    ap.add_argument("--skid-steer", action="store_true")
-    ap.add_argument("--radius", type=float, default=0.6, help="car turning radius (m)")
+    ap.add_argument("--car", action="store_true",
+                    help="car-like Reeds-Shepp base planner (D-022) instead of the "
+                         "default skid-steer planner (D-015, default since D-028)")
+    ap.add_argument("--radius", type=float, default=0.6,
+                    help="car turning radius (m), used with --car")
+    ap.add_argument("--skid-steer", action="store_true",
+                    help="no effect: skid-steer is the default (D-028); kept so old "
+                         "commands still work")
     ap.add_argument("--phone", type=float, nargs=3, metavar=("X", "Y", "YAW_DEG"),
                     help="override phone pose on the coffee table")
     ap.add_argument("--random-phone", action="store_true",
@@ -193,10 +222,9 @@ def main():
 
     ps = PlanningScene(phone_pose=RigidTransform([0.0, 0.0, -10.0]))
     planner = (
-        BasePlanner(ps)
-        if args.skid_steer
-        else CarBasePlanner(ps, turning_radius=args.radius)
+        CarBasePlanner(ps, turning_radius=args.radius) if args.car else BasePlanner(ps)
     )
+    print(f"Base planner: {type(planner).__name__}", flush=True)
 
     # Load cached NBV surface cells, viewpoints, and the map-independent part
     # of the detection matrix (or build once). Occlusion comes from the voxel
@@ -253,7 +281,7 @@ def main():
     base_trajs = []
     full_path = [q_base.copy()]
     belief_history = []
-    banned_views = set()
+    bans = ViewBans(viewpoints)  # D-020: views looked from or unreachable
     found = False
     viewpoints_visited = 0
     # Free / occupied / unknown map from the search camera's depth (D-023).
@@ -309,7 +337,7 @@ def main():
         # 4. Pick the best NBV target for b_focus, then step continuously toward it
         t0 = time.time()
         v, chance = select_next_viewpoint(
-            b_focus, P, q_base, viewpoints, banned=banned_views,
+            b_focus, P, q_base, viewpoints, banned=bans.banned,
             voxel_map=search_map, cells=cells,
         )
         t_select += time.time() - t0
@@ -322,14 +350,16 @@ def main():
             break
 
         goal_pose = viewpoints[v]
-        plan = step_toward(ps, planner, q_base, goal_pose, rng, step_dist=1.8)
+        plan = step_toward(ps, planner, q_base, goal_pose, rng, step_dist=STEP_DIST)
         if plan is None:
-            banned_views.add(v)
+            bans.unreachable(v)
             continue
 
+        # Within one move of the view: this move tried to reach it (D-020).
+        tried_to_reach = np.linalg.norm(goal_pose[:2] - q_base[:2]) <= STEP_DIST
         base_trajs.append(plan.trajectory)
         full_path.extend(plan.path[1:])
-        q_base = plan.trajectory.value(plan.trajectory.end_time()).ravel()
+        q_base = end_pose(plan.trajectory)
 
         # 5. Render the search camera at the actual pose q_base: red-pixel
         # detection, and its depth updates the voxel map (D-023).
@@ -355,14 +385,16 @@ def main():
         # Bayesian miss update with observed visibility at the actual pose:
         # only cells the depth image reached count as looked at (D-023).
         b = update_after_observed_miss(b, observed_visibility(q_base, cells, view))
-        if np.linalg.norm(q_base[:2] - goal_pose[:2]) < 0.3:
-            banned_views.add(v)
+        # D-020: ban the views actually looked from (position and heading),
+        # and the target after repeated failed tries to reach it.
+        bans.looked(q_base, target=v, tried_to_reach=tried_to_reach)
 
     print(
         f"Search map: {search_map.n_views} views integrated in {t_map:.1f} s; "
         f"viewpoint selection {t_select:.1f} s",
         flush=True,
     )
+    print_base_motion("search", base_trajs)
     if not found:
         raise SystemExit("Audio-visual search did not detect the phone within max steps.")
 
@@ -387,11 +419,15 @@ def main():
         ps, planner, q_base, approach_target, seed=args.seed
     )
     if approach is None:
-        raise SystemExit("No reachable base pose found near the depth estimate.")
-    approach_drive_time = approach.base_plan.trajectory.end_time()
+        raise SystemExit(
+            "No reachable base pose found near the depth estimate."
+            + planner_failure(planner)
+        )
     base_trajs.append(approach.base_plan.trajectory)
     full_path.extend(approach.base_plan.path[1:])
-    q_base = approach.q_base
+    # Continue from where the drive actually ends (yaw as executed, so the
+    # next plan starts without a 2 pi jump; K-2).
+    q_base = end_pose(approach.base_plan.trajectory)
 
     # Take one fresh TDOA measurement from the closer, post-approach mic pose.
     X_WM = ps.gripper_pose(ps.full_q(q_base=q_base, q_arm=q_arm_stow))
@@ -438,16 +474,17 @@ def main():
             ps, planner, q_base, approach_target, seed=args.seed
         )
     if inspection is None:
-        raise SystemExit("No reachable top-down wrist-camera view found.")
+        raise SystemExit(
+            "No reachable top-down wrist-camera view found." + planner_failure(planner)
+        )
     print(
         f"[P2] Selected local view={np.round(inspection.target, 3)} "
         f"(posterior coverage={selected_view_score:.3f})",
         flush=True,
     )
-    inspection_drive_time = inspection.base_plan.trajectory.end_time()
     base_trajs.append(inspection.base_plan.trajectory)
     full_path.extend(inspection.base_plan.path[1:])
-    q_base = inspection.q_base
+    q_base = end_pose(inspection.base_plan.trajectory)  # = inspection.q_base mod 2 pi
     print(
         f"[P2] RGB-D-directed inspection target={np.round(inspection.target, 3)} "
         f"base={np.round(q_base, 3)}",
@@ -524,12 +561,13 @@ def main():
     )
     print(f"[P2] choose_base finished in {time.time() - t0:.2f} s | stats={stats}", flush=True)
     if grasp_plan is None:
-        raise SystemExit(f"No reachable parking pose found ({stats})")
+        raise SystemExit(
+            f"No reachable parking pose found ({stats})" + planner_failure(planner)
+        )
 
     park_plan = park_plans[tuple(grasp_plan.q_base)]
     print(f"[P2] Parking pose {np.round(grasp_plan.q_base, 3)} | {planner.describe(park_plan)}", flush=True)
-    base_trajs.append(park_plan.trajectory)
-    full_path.extend(park_plan.path[1:])
+    full_path.extend(park_plan.path[1:])  # park_plan.trajectory joins in Phase 3
 
     print("[P2] Planning arm path (stow -> pregrasp)...", flush=True)
     t0 = time.time()
@@ -550,40 +588,23 @@ def main():
     print(f"[P2] Lift solved in {time.time() - t0:.2f} s | Phase 2 total: {time.time() - t_p2:.2f} s", flush=True)
 
     # --- Phase 3: Assemble Full Timeline & Simulate -------------------------
-    drive_traj = sim.concat(base_trajs)
-    T_drive = drive_traj.end_time()
-    T_inspection_hold = 0.5
-    T_close, T_settle = 1.5, 1.5
-
-    arm_traj = sim.concat([
-        sim.hold(q_arm_stow, approach_drive_time + inspection_drive_time),
-        arm_to_inspection,
-        sim.hold(inspection.q_arm, T_inspection_hold),
-        arm_to_stow,
-        sim.hold(
-            q_arm_stow,
-            T_drive - approach_drive_time - inspection_drive_time,
-        ),
-        arm_to_pre,
-        sim.smooth_samples(grasp_plan.approach, DT),
-        sim.hold(q_at_grasp, T_close),
-        sim.smooth_samples(lift, DT),
-        sim.hold(lift[-1], T_settle),
-    ])
-    T_end = arm_traj.end_time()
-
-    q_base_end = drive_traj.value(T_drive).ravel()
-    base_traj = sim.concat([drive_traj, sim.hold(q_base_end, T_end - T_drive)])
-
-    t_close = (
-        T_drive + arm_to_inspection.end_time() + T_inspection_hold
-        + arm_to_stow.end_time() + arm_to_pre.end_time() + APPROACH_TIME
+    # Base stops at the inspection pose while the arm takes the wrist-camera
+    # view, then drives to the parking pose; see wimp/fetch_timeline.py.
+    timeline = build_fetch_timeline(
+        drive_to_inspection=base_trajs,
+        park_drive=park_plan.trajectory,
+        q_arm_stow=q_arm_stow,
+        q_arm_inspection=inspection.q_arm,
+        arm_to_inspection=arm_to_inspection,
+        arm_to_stow=arm_to_stow,
+        arm_to_pregrasp=arm_to_pre,
+        approach=grasp_plan.approach,
+        lift=lift,
+        dt=DT,
     )
-    gripper_traj = sim.concat([
-        sim.hold(sim.GRIPPER_OPEN, t_close),
-        sim.ramp(sim.GRIPPER_OPEN, sim.GRIPPER_CLOSED, 1.0),
-        sim.hold(sim.GRIPPER_CLOSED, T_end - t_close - 1.0),
-    ])
+    base_traj, arm_traj, gripper_traj = timeline.base, timeline.arm, timeline.gripper
+    T_drive, T_end, t_close = timeline.t_parked, timeline.t_end, timeline.t_close
+    print_base_motion("all", [base_traj])
     print(f"Planning total {time.time() - t_all:.1f} s; motion lasts {T_end:.1f} s")
 
     meshcat = scene.start_meshcat()

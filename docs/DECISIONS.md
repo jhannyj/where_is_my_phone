@@ -99,6 +99,13 @@ motion between two poses: drive length + w × (|turn 1| + |turn 2|).
 
 **Default chosen:** random shortcutting.
 
+*2026-12-03 (K-1, implementation):* the skid-steer planner now first checks
+the direct turn-drive-turn edge and uses it if it is collision-free, as the
+car planner already did; RRT-Connect + shortcutting runs only otherwise.
+Shortcutting would reach the same path, but `step_toward`'s fallback
+shortcuts only 10 times, and random detours survived (a 45° turn in place
+executed as 5.5 rad of turning and 0.75 m of driving).
+
 ---
 
 ## D-006 Time parameterization 🟡
@@ -480,6 +487,31 @@ Audio-visual additionally splits the room into 2 × 2 sectors and searches the
 sector with the most belief mass first ("grid-first"), switching once a
 sector is cleared.
 
+**Which views are banned (rule revised 2026-12-03, shared by both methods,
+`ViewBans` in `wimp/NBV_Selection.py`).** A candidate view is removed from
+selection when
+1. the robot **looked from it**: the pose it actually reached is within
+   0.3 m of the view's position **and** within 22.5° of its heading (half
+   the 45° spacing between candidate headings; yaw compared modulo 2π).
+   Every view that matches the reached pose is banned, not only the one
+   the robot was aiming for;
+2. it is **unreachable**: `step_toward` found no motion toward it, or the
+   robot tried twice to reach it (the view was within one move, 1.8 m) and
+   ended somewhere else both times (e.g. `step_toward` side-stepped an
+   obstacle). Moving toward a view farther than one move does not count as
+   a failed try.
+
+Before, a view was banned whenever the robot stopped within 0.3 m of it at
+*any* heading (both methods), and vision-only also banned a view after it
+had been chosen twice, even while the robot was still driving toward it.
+So a close-up view the robot passed facing elsewhere was lost, and far
+views were dropped after two 1.8 m moves. The 0.3 m / 22.5° tolerances and
+the two-tries limit were **accepted by Jhanny (2026-12-04) as defaults**
+(alternatives kept on record: a tolerance from the overlap of the two camera
+footprints; counting any non-arrival as a failed try). In search-only runs on
+2026-12-03 (5 audio-visual seeds, vision-only seeds 0 and 1; K-1 table)
+the new rule chose as many views as the old one in every run.
+
 **Known simplifications (stand-ins):** until D-023, `occluded()` returned
 "nothing occluded", so the planning model assumed furniture never blocks the
 view. **Updated by D-023:** `P` is now multiplied by the expected ray
@@ -529,6 +561,10 @@ E-11).
 **Decision:** `visual_fetch` and `audio_visual_fetch` use `CarBasePlanner`
 (radius 0.6 m, RRT step 0.6, edge resolution 0.06) by default; `--skid-steer`
 switches back to D-015's planner. D-015 is still valid as the alternative.
+
+*2026-12-03:* the default is now skid-steer (D-028). The car planner is
+selected with `--car` (`--radius` as before); `--skid-steer` still parses
+and does nothing.
 
 **Revisit if:** the car planner fails in tight spots that the skid-steer
 planner handles, or time-to-grasp differs a lot between the two (E-7).
@@ -665,6 +701,10 @@ turned a near tie (chance 0.862 for turning in place vs. 0.861 for
 driving 0.5 m closer, after unknown voxels on that ray) into a turn in
 place. Without occlusion the closer view would have won. Before D-023
 this run saw the phone with 85 px from (2.0, −1.5).
+*Update 2026-12-03 (D-028, K-2/K-3 fixes):* all four canaries and the car
+inspection probe pass (`--runslow -m slow`: 5 passed); with skid-steer,
+`audio_visual_other_pose` detects in 5 views. The 2.4 m range gap itself
+is unchanged (D-024).
 
 **Known gaps found while implementing:**
 - The planning frustum is 90° wide (D-020), the rendered image only about
@@ -756,7 +796,7 @@ phone unreachable); then constrain the generator rather than drop it.
 
 ---
 
-## D-028 Default base planner: skid-steer ⏳ (decided 2026-12-03, not implemented)
+## D-028 Default base planner: skid-steer ✅ (decided and implemented 2026-12-03)
 
 **Context:** with the voxel map in (D-023), the car-like default (D-022)
 caused most failures: RRT with Reeds–Shepp edges can stall 8+ minutes when
@@ -777,6 +817,28 @@ E-12. D-022's author should be told the default changed.
 **Revisit if:** time-to-grasp is dominated by stop-and-turn timing (then
 smoother timing per E-7), or E-12 shows the car planner is competitive once
 fixed.
+
+**Implemented (2026-12-03).**
+- `visual_fetch`, `audio_visual_fetch`, `audio_fetch`, `audio_search` now
+  build `BasePlanner` (D-015) unless `--car` is given; `--radius` still sets
+  the car's turning radius; `--skid-steer` still parses and does nothing, so
+  old commands run. (`fetch_phone` and `drive_to_goal` already defaulted to
+  skid-steer with `--car`.) Every search move, the approach, the inspection
+  drive and the parking drive (choose_base's reachability check) use the
+  one planner object. `run_trials` passes no planner flag, so its trials
+  now use skid-steer. Each run prints `Base planner: <class>`.
+- The car planner got time budgets (K-3) and keeps the speed limits (K-2);
+  otherwise it is unchanged.
+- Fixes found on the way: the skid-steer planner raised when asked to plan
+  to the pose it was already at (the audio-visual search can pick the view
+  the robot stands on as its first view; the car planner returned a 0.1 s
+  hold there). It now returns a 0.1 s hold too. It also always ran
+  RRT-Connect, even when the direct turn–drive–turn motion was free, and
+  random detours survived `step_toward`'s 10 shortcut tries (K-1); it now
+  uses the direct motion when it is collision-free (D-005 note).
+
+Results: see the before/after batch table under K-3 and the turning
+table under K-1 (Known issues, below).
 
 **D-023 provisional parameters (Jhanny, 2026-12-03):** accepted as defaults
 for now; the main ones are swept in E-13.
@@ -835,13 +897,20 @@ and phone within 3 cm of the pads).
 - **E-11 Audio noise sweep (D-021):** vary TDOA noise and echo probability to
   find where audio stops helping. Shows how much of method B's advantage
   depends on the chosen noise levels.
-- **E-12 Car vs. skid-steer base (D-022):** `--skid-steer` vs. default, for
-  planning failures and time-to-grasp.
+- **E-12 Car vs. skid-steer base (D-022, D-028):** `--car` vs. default
+  (skid-steer), for planning failures and time-to-grasp. Each run prints
+  `BASE_MOTION` lines (yaw turned, distance, peak speeds) to compare motion
+  too. Fix the Reeds–Shepp families first (K-1), or the car loops.
 - **E-13 Search voxel map parameters (D-023):** `UNKNOWN_PASS_PROB`
   0.9 / 0.98 / 1.0, voxel size 0.05 / 0.1 / 0.2 m, and planning field of
   view 90° vs. the camera's real ~75°. Also an "occlusion off" ablation
   (`voxel_map=None` and the old miss update) to measure what D-023 adds.
-  Report detection rate, viewpoints and time to detection.
+  Report detection rate, viewpoints and time to detection. A first
+  search-only check of the 75° field of view is in the K-1 table.
+- **E-14 Turn cost in view selection (D-020, K-1):** `travel_time` × 1.5
+  (to match D-006's executed timing), `LOOK_TIME`, and a heading-change
+  penalty or lookahead. Report time to detection, looks, yaw turned and
+  distance (`BASE_MOTION`). First search-only numbers are in the K-1 table.
 
 ---
 
@@ -870,23 +939,161 @@ Resolved: OPEN-3 → D-020, OPEN-6 → D-019.
 
 - **K-1 Robot turns in circles a lot during search** (Jhanny, watching
   `visual_fetch --seed 27` and `audio_visual_fetch --seed 1`, 2026-12-03).
-  Unverified hypothesis: NBV's `travel_time` assumes a skid-steer base that
-  turns in place cheaply, so it favours new headings at nearby positions. The
-  default car-like planner (D-022) cannot turn in place, so each "cheap"
-  heading change becomes a loop. Also possibly related: `reeds_shepp`
-  only tries 3 of the Reeds–Shepp path families, so it returns paths longer
-  than the shortest (found by the test suite; strict xfail in
-  `tests/test_reeds_shepp.py`). Check: compare with `--skid-steer`, and make
-  `travel_time` use the planner's real path cost.
-- **K-2 Very fast, unrealistic spinning near the end of the animation**
-  (same runs). Cause unknown, may be related to K-1. Candidates to check:
-  yaw rate not limited in some trajectory segment (time parameterization
-  only bounding translation speed), a yaw wrap-around (±π) in an
-  interpolated segment, or the jump between search and grasp phases.
-- **K-3 Car planner can run 8+ minutes** finding a wrist-camera inspection
-  pose (5000-iteration RRT, brute-force nearest neighbour, no time budget).
-  Several audio-visual runs hit the 900 s trial timeout this way (test suite
-  finding).
+  ✅ loops fixed 2026-12-03 (D-028 + a skid-steer planner fix); the
+  remaining turning comes from how view selection scores turns, a team
+  choice (options below). **Decision (Jhanny, 2026-12-04):** keep the
+  current scoring; compare the alternatives as experiment E-14 during data
+  collection. Measured with the commanded base during the
+  search (`BASE_MOTION` search line; phone at (2.85, −0.3), yaw 20°):
+
+  | Search phase, mean per run | Vision-only (10 seeds) | Audio-visual (5 seeds) |
+  |---|---|---|
+  | Before: car default (D-022) | 25.5 rad / 20.5 m, 22.8 looks | 11.3 rad / 12.3 m, 7.4 looks |
+  | After: skid-steer default + direct edge | 18.5 rad / 9.7 m, 23.6 looks | 4.4 rad / 8.1 m, 7.4 looks |
+
+  Causes, in order of size:
+  1. **The car planner executed NBV's moves with loops** (fixed by D-028).
+     NBV picks the same look poses whichever planner drives (its
+     `travel_time` is a skid-steer turn–drive–turn estimate; vision seed 0
+     looks from the same first 22 poses with both planners), but the car
+     drives each move along a Reeds–Shepp path: per run, 1.3–2.9× the
+     turning and 1.2–2.2× the distance a skid-steer base needs between the
+     same poses (vision seed 0: 29.4 rad / 22.8 m vs. 20.7 rad / 10.6 m). With only 3
+     of the Reeds–Shepp families (`tests/test_reeds_shepp.py` xfail), small
+     heading changes become loops: one step turned −5.5 rad for a +0.79 rad
+     change of heading.
+  2. **Random detours in skid-steer plans** (implementation bug, fixed; D-005
+     note). The skid-steer planner always ran RRT-Connect, and
+     `step_toward`'s fallback shortcuts only 10 times, so a 45° turn in
+     place could execute as 5.5 rad of turning plus 0.75 m of driving. It
+     now uses the direct turn–drive–turn motion when that is collision-free.
+     In search-only runs (5 audio-visual seeds) this cut search turning from
+     6.8 to 4.4 rad and looks from 9.8 to 7.4, and seed 0 now detects the
+     phone (before: not detected after 15 looks).
+  3. **What remains is view selection, not the planner.** Vision-only turns
+     about 0.8 rad per look, and about half of its moves (12 of 26 in seed
+     0) are 45° turns in place to the neighbouring heading: it scans each
+     spot. D-020's score makes that the cheapest option (a 45° turn is
+     estimated at 1 s + 1 s look, vs. 2 s per metre of driving). About
+     19 rad in about 24 looks is three full turns per search: it looks like
+     circling, but it is a scan, not a loop.
+
+  Search-only sensitivity runs (final planner code; 5 audio-visual seeds and
+  vision-only seeds 0 and 1; one change at a time; yaw / distance / looks;
+  "turn-only" = moves without driving):
+
+  | Change | Audio-visual | Vision-only | Vision turn-only moves |
+  |---|---|---|---|
+  | none | 4.4 rad / 8.1 m / 7.4 | 18.9 rad / 9.9 m / 24 | 11.5 |
+  | planning HFOV 75° (the camera's real) instead of 90° | 5.1 / 8.0 / 7.2 | 17.8 / 13.1 / 24 | 8.5 |
+  | `LOOK_TIME` 3 s instead of 1 s | 5.6 / 7.6 / 6.2 | 18.9 / 15.9 / 26 (seed 0 not detected) | 10 |
+  | `travel_time` × 1.5 (= D-006's executed time) | 4.6 / 7.5 / 6.8 | 17.3 / 9.9 / 24 | 11.5 |
+  | old ban rule (D-020) | 4.4 / 8.2 / 7.4 | 18.9 / 9.9 / 24 | 11.5 |
+
+  None of these changes the turning much. **Options (scoring changes, not
+  implemented; team to decide):** (a) keep as is: scanning in place is
+  reasonable, and the ~11 turn-only moves cost about 17 s of the ~65 s
+  vision-only search drive; (b) make `travel_time` match the executed timing
+  (× 1.5, which is the same as weighting the 1 s look time less):
+  consistent with D-006; here audio-visual needed 6.8 instead of 7.4 looks
+  and vision-only turned 1.6 rad less, the rest about equal; (c) planning
+  field of view 75° (already in E-13): fewer
+  turns in place but more driving; (d) a heading-change penalty or
+  lookahead in D-020 if the scan is judged wasteful; (e) for the car
+  (E-12): complete the Reeds–Shepp families and let NBV use the car's path
+  cost. Suggested: (b), with (c) measured in E-13 and (b)–(d) in E-14.
+
+- **K-2 Very fast, unrealistic spinning near the end of the animation;
+  grasp misses by ~1 m** ✅ fixed 2026-12-03. Found by sampling the
+  commanded base trajectory every 10 ms and logging the simulated base.
+  Causes:
+  1. **Yaw jumps of 2πk where two phases meet** (the spin and the misses).
+     The search starts each move from the pose where the last one ended, so
+     its yaw is continuous but unwound: with the car's loops (K-1) it reached
+     −14.9 rad by detection in vision-only seeds 0/2/3/7. Phase 2 then set
+     the robot pose to the chosen base pose (`inspection.q_base`,
+     `approach.q_base`), whose yaw is written within about ±3π/2, and planned
+     the next drive from there. Joined end to end, the yaw reference jumped
+     by 4π (6 of the 7 vision-only runs that got that far) or 2π
+     (audio-visual seeds 1 and 4) at the start of the parking drive, near
+     the end of the animation. The yaw PD (p = 3000) chased the step: the
+     simulated base spun at up to 48–55 rad/s (limit 0.8). In seeds 0/2/3/7
+     (same search path) the spinning robot hit furniture and stopped 0.75 m
+     from its parking pose: the 101.6 cm "phone-to-pads" misses. Seeds 4
+     and 6 spun just as fast but got away with it.
+  2. **Arm inspection on the wrong clock.** The arm went to the
+     wrist-camera posture `inspection_drive_time` seconds after the *start*
+     of the run, i.e. in the middle of the search drive, and the base never
+     paused at the inspection pose.
+  3. **Car timing overshoot.** `reeds_shepp.time_parameterize` interpolates
+     its samples with cubic Hermite segments, which overshoot where an arc
+     meets a straight: up to 0.855 rad/s commanded (7 % over W_MAX) in
+     audio-visual seed 3.
+
+  Fix: `sim.concat_base` joins base trajectories, shifting each one by the
+  multiple of 2π that makes it start where the previous one ended (yaw is
+  a continuous joint, so this is the same pose), and raises on any other
+  gap; the pipelines also continue each phase from the pose where the drive
+  actually ended (`fetch_timeline.end_pose`). `wimp/fetch_timeline.py`
+  builds the executed timeline for both methods: the base stops at the
+  inspection pose while the arm looks, and the arm is stowed whenever the
+  base moves (time-to-grasp is computed the same way as before). The car
+  planner slows a trajectory down uniformly if it would exceed V_MAX or
+  W_MAX. `base_planner.base_motion_report` checks a base reference
+  (continuity via 10 ms finite differences, peak speeds via derivatives);
+  every fetch run prints `BASE_MOTION` lines for the search and the whole
+  run, and a warning if a limit is exceeded. Tests:
+  `tests/test_base_motion.py` (whole concatenated fetch plan with a wound-up
+  start yaw, both planners: continuous, |yaw rate| ≤ W_MAX, speed ≤ V_MAX;
+  the old joining jumps; timeline order), and the slow end-to-end tests
+  assert the `BASE_MOTION` lines. **After:** commanded peak 0.800 rad/s and
+  0.500 m/s in every run of the batch under K-3, simulated base peak
+  0.81–0.83 rad/s (PD tracking), no grasp misses.
+
+- **K-3 Car planner can run 8+ minutes** ✅ fixed 2026-12-03. Cause (stack
+  dump of a stuck run): not the 5000 iterations as such, but RRT-Connect's
+  CONNECT step looping forever. CONNECT keeps extending toward a target
+  until it reaches it; with the Reeds–Shepp steering, a point part-way
+  along the returned path can be *farther* from the target than the rest
+  of the path (incomplete path families, K-1), so it never arrived. Fix:
+  CONNECT now stops when a step does not get closer (never happens with a
+  consistent steering function, so skid-steer and arm planning are
+  unchanged), RRT-Connect takes an optional wall-clock budget checked every
+  iteration and every CONNECT step, and `CarBasePlanner` uses 10 s per query
+  and 120 s per run; then `plan()` returns None, `last_failure` says why,
+  `[car planner] ...` is printed, and the fetch scripts add it to their exit
+  message. The probe query (`test_car_inspection_planning_returns_within_time_budget`)
+  now finds a plan in about 4 s (strict xfail removed). With skid-steer as
+  the default (D-028), no run in the after batch below timed out (before: 4
+  of 15 hung until the 900 s limit). The budgets are implementation limits:
+  every successful car query in the D-023 batch took under 1.3 s.
+
+  **Before/after batch** (phone at (2.85, −0.3), yaw 20°, default steps,
+  900 s timeout, 3 runs in parallel in Docker; "yaw" and "dist" = total
+  yaw turned and distance driven by the commanded base in the search phase,
+  mean per run):
+
+  | | Before (car default) | After (skid-steer default + K-2/K-3 fixes + D-020 ban rule) |
+  |---|---|---|
+  | Vision-only, 10 seeds: detected / success | 10 / 3 | 10 / **10** |
+  | Vision-only: timeouts / grasp misses | 3 / 4 (misses at 101.6 cm) | 0 / 0 |
+  | Vision-only: mean time-to-grasp (successes) | 96.6 s | 85.8 s |
+  | Vision-only: wall time per trial | 54–78 s, 3 at 900 s | 56–69 s |
+  | Vision-only: search yaw / dist | 25.5 rad / 20.5 m | 18.5 rad / 9.7 m |
+  | Audio-visual, 5 seeds: detected / success | 5 / 4 | 5 / **5** |
+  | Audio-visual: timeouts | 1 | 0 |
+  | Audio-visual: mean time-to-grasp (successes) | 67.0 s | 60.0 s |
+  | Audio-visual: wall time per trial | 38–57 s, 1 at 900 s | 37–50 s |
+  | Audio-visual: search yaw / dist | 11.3 rad / 12.3 m | 4.4 rad / 8.1 m |
+
+  Whole run (search to lift, runs that got there): vision-only 40.5 rad /
+  25.3 m before, 21.1 rad / 11.4 m after; audio-visual 20.3 rad / 17.7 m
+  before, 8.3 rad / 10.5 m after. Every after run printed `BASE_MOTION ...
+  "ok": true` with commanded peaks of 0.800 rad/s and 0.500 m/s. Before,
+  vision-only time-to-grasp is the mean of only 3 successes. The table is
+  one phone pose with 15 runs, so it shows the bugs are gone, not how the
+  methods compare.
+
 - **K-4 `run_trials` workers share Meshcat port 7000**; parallel runs crash
   and are logged as failed trials (test suite finding). Must be fixed before
   data collection.
