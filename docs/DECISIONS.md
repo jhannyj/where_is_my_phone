@@ -481,7 +481,9 @@ grid gets too slow for larger rooms.
 
 **Decision:** candidate viewpoints are collision-free (x, y, yaw) on a 0.5 m
 grid with 8 headings. `P[v, c]` = in camera frustum (90° × 60°,
-0.3–5 m) × range falloff (1 up to 2 m, 0 at 5 m) × 0.95. Pick
+0.3–5 m) × range falloff (1 up to 2 m, 0 at 5 m) × 0.95. *(D-024: the range
+falloff is now measured per blur condition; clear air 0.95 up to 1.57 m, 0
+at 3.06 m.)* Pick
 `argmax (P @ b) / (travel_time + 1 s)`; already-visited views are banned.
 Audio-visual additionally splits the room into 2 × 2 sectors and searches the
 sector with the most belief mass first ("grid-first"), switching once a
@@ -518,6 +520,8 @@ view. **Updated by D-023:** `P` is now multiplied by the expected ray
 transmission through a voxel map built during search, and a miss only lowers
 the belief of cells the depth image actually reached. The `SMOKE` factor in
 `P` is fixed at 1.0 and is not linked to the blur level used for smoke (E-9).
+*Update (D-024):* `SMOKE` is removed; the range falloff is calibrated per
+blur condition and chosen from the trial's blur setting.
 
 **Revisit if:** the planner keeps choosing views that turn out to be blocked
 (done: D-023), or search time is dominated by back-and-forth travel (add
@@ -618,7 +622,8 @@ resolution makes thin furniture look see-through.
   (occupied wins over free, as before). A dense unknown / free / occupied
   grid over the room is kept in sync for fast ray marching.
 - **Planning, expected visibility.** `P[v, c] = (frustum × range falloff ×
-  MAX_DETECT × SMOKE, the unchanged D-020 model) × T(v, c)`, where `T = 0` if
+  MAX_DETECT × SMOKE, the unchanged D-020 model; since D-024 the calibrated
+  range model of the trial's blur condition, no SMOKE) × T(v, c)`, where `T = 0` if
   an occupied voxel lies on the ray from the camera to the point just above
   cell `c`, otherwise `UNKNOWN_PASS_PROB ^ (unknown ray length / voxel
   size)`; free voxels pass. The map-independent part is still cached on
@@ -631,7 +636,7 @@ resolution makes thin furniture look see-through.
   (about 20 s per step).
 - **Belief update after a miss, observed visibility.** `p_seen(c) =
   (frustum × range falloff × MAX_DETECT × SMOKE at the pose actually
-  reached) × [the rendered depth reached c]`. "Reached" means `c` projects
+  reached) × [the rendered depth reached c]` (same D-024 model as planning). "Reached" means `c` projects
   into the rendered image and the depth at its pixel is at least the cell's
   depth minus `OBSERVED_DEPTH_TOL`. Then `b ← b (1 − p_seen)`, normalised.
   A cell hidden behind furniture gets `p_seen = 0`, so a miss never lowers
@@ -705,6 +710,10 @@ this run saw the phone with 85 px from (2.0, −1.5).
 inspection probe pass (`--runslow -m slow`: 5 passed); with skid-steer,
 `audio_visual_other_pose` detects in 5 views. The 2.4 m range gap itself
 is unchanged (D-024).
+*Update 2026-12-04 (D-024):* the measured clear-air hit rate at 2 m is
+0.69, not the 0.95 the model assumed; the calibrated model gives 0.66 at
+the first partial sighting's 2.02 m. Details, and what partial sightings
+still do to the belief, under D-024.
 
 **Known gaps found while implementing:**
 - The planning frustum is 90° wide (D-020), the rendered image only about
@@ -712,16 +721,21 @@ is unchanged (D-024).
   they keep their belief and keep attracting views (visited views are
   banned, so this costs extra views, not loops). Not changed here, to keep
   D-020's model; candidate fix: use the camera's real field of view.
+  *Measured (D-024):* 75.2° from the intrinsics; a phone is still counted
+  up to 40.5° off-axis (77.5° in total with its half-width).
 - Cells the search camera can never see (e.g. floor under furniture) now
   keep their belief, while before they were crossed off by misses. Search
   can spend views on them until the step limit.
 - With depth blur (the smoke proxy, E-9), blurred depth at object edges can
   add occupied voxels in free space. That makes the planner more cautious,
-  never over-confident.
+  never over-confident. *Measured (D-024):* the effect is large (at σ 1.5,
+  36 % of in-range planning rays blocked that the clear map leaves open)
+  and comes mostly from the robot's own arm in the image, not from scene
+  edges; details and options under D-024.
 
-## D-024 Smoke in the planner: detection range shortened, calibrated per blur level ⏳ (decided 2026-12-03, not implemented)
+## D-024 Smoke in the planner: detection range calibrated per blur level ✅ (decided 2026-12-03, implemented 2026-12-04)
 
-**Context:** `SMOKE` in `NBV_Selection.py` is fixed at 1.0 and not linked to
+**Context:** `SMOKE` in `NBV_Selection.py` was fixed at 1.0 and not linked to
 the blur used as the smoke proxy (E-9).
 
 | Option | Pros | Cons |
@@ -736,7 +750,258 @@ detection-range parameters to it. Save the calibration data and plot.
 Assumes the robot knows the smoke level of the trial.
 
 **Revisit if:** detection also depends strongly on angle or on furniture
-colour; then fit a richer model.
+colour; then fit a richer model. (Measured below: it does, moderately, at
+2–2.5 m; the pooled fit is kept for now.)
+
+**Implementation (2026-12-04).** Code: `wimp/calibrate_detection.py` (new),
+`wimp/NBV_Selection.py` (`DetectionModel`, `detection_model()`,
+`blur_condition_key()`; `SMOKE`, `FULL_RANGE`, `ZERO_RANGE` removed),
+`wimp/visual_fetch.py`, `wimp/audio_visual_fetch.py`,
+`wimp/perception/zed_detector.py` (`set_phone_pose()`, `render()` for the
+calibration), `wimp/adding_noise/run_trials.py` (default sigmas and kernel
+as named constants, so the calibration covers exactly run_trials'
+conditions). Data: `data/calibration/detection_counts.csv` (raw red-pixel
+counts), `data/calibration/detection_range.json` (fitted parameters; what
+the planner loads), `data/calibration/detection_range.png` (plot). Tests:
+`tests/test_detection_calibration.py` (new), plus updates in
+`tests/test_nbv_selection.py`, `tests/test_search_pipelines.py`,
+`tests/test_search_voxel_map.py`.
+
+- **Measurement** (`python -m wimp.calibrate_detection`, about 5 min in
+  Docker). Phone locations are drawn from the planner's own surface cells:
+  4 on the floor and 4 on furniture tops (in this room: TV shelf, two
+  couch-seat spots, coffee table). Nothing about the room is hard-coded, so
+  it re-runs unchanged on D-027 layouts. Per location: 15 camera-to-phone
+  distances (0.6–5 m) × 5 image bearings (−30° to +30°) × 4 phone yaws
+  relative to the line of sight (0/45/90/135°). The robot is placed so the
+  search camera (D-016) sees the phone at exactly that distance and bearing;
+  up to 24 approach directions are tried until the base is collision-free
+  (arm stowed, same checker as the planners), the whole phone is inside the
+  image, and every phone pixel has a clear line of sight (exact ray/box test
+  against the rendered depth, so furniture or the robot's own gripper in
+  front of the phone rejects the pose). 1,657 poses were accepted (812
+  floor, 845 furniture). The rest are impossible (a floor phone closer than
+  about 1.25 m is below the image) or occluded; the JSON counts them. Each
+  pose is rendered once, every run_trials blur condition (clear;
+  colour / depth / both × σ 0.5 / 1 / 1.5, kernel 5) is applied to that
+  image exactly as the detector does, and the red pixels are counted. 200
+  phone-hidden views have 0 red pixels under every condition: no false
+  positives in this room.
+- **Fit.** The per-run threshold T is uniform on 20–100 px (D-016), so the
+  hit rate of a pose with n red pixels is P(T ≤ n) (marginalised over T;
+  provisional, below). D-020's piecewise-linear form is kept and fitted by
+  least squares over all samples. The free fit's plateau is 1.0; the
+  planner caps it at `MAX_DETECT` = 0.95 (a miss never zeroes a cell) and
+  the two ranges are refitted at that cap.
+
+  | Blur condition (run_trials) | full range | zero range | max | RMSE vs. 0.25 m bins | worst bin | linear form OK |
+  |---|---|---|---|---|---|---|
+  | clear; depth σ 0.5 / 1 / 1.5 | 1.57 m | 3.06 m | 0.95 | 0.042 | 0.07 at 3 m | yes |
+  | colour or both, σ 0.5 | 1.59 m | 3.08 m | 0.95 | 0.040 | 0.07 at 3 m | yes |
+  | colour or both, σ 1 | 1.75 m | 3.30 m | 0.95 | 0.041 | 0.10 at 3.5 m | yes |
+  | colour or both, σ 1.5 | 1.79 m | 3.36 m | 0.95 | 0.042 | 0.11 at 3.5 m | **no** (tail) |
+  | *old D-020 model, every condition* | *2.0 m* | *5.0 m* | *0.95* | | *0.53 at 2.75 m* | |
+
+  Plot: `data/calibration/detection_range.png`. Measured clear-air hit rate
+  (all samples): 1.0 up to 1.5 m, 0.88 at 1.75 m, 0.69 at 2 m, 0.46 at
+  2.25 m, 0.30 at 2.5 m, 0.11 at 3 m, 0.02 at 3.5 m, 0 from 4 m. The old
+  model said 0.95 up to 2 m and 0.63 at 3 m, so it over-trusted every look
+  beyond about 1.6 m.
+- **Fit quality.** Clear air is within 0.075 of every bin. At σ 1.5 colour
+  blur the measured tail is convex (0.11 at 3.5 m, 0.04 at 4 m, where the
+  line is already 0), so the worst bin is 0.11 and the JSON flags
+  `linear_form_ok: false` (limit 0.10). The per-sample RMSE (0.131) is barely
+  above that of the best possible function of distance alone (0.124): the
+  remaining scatter comes from surface and viewing angle, not from the
+  linear shape. If the tail matters, a richer form (**proposed, not
+  implemented**): model the count itself, n(d) ≈ n₀ (d₀/d)^2.4 with
+  log-normal scatter per condition (the measured log-log slope is −2.4),
+  and P = P(T ≤ n); or a logistic in d. Both can be fitted from the CSV
+  that is already saved.
+- **Findings.**
+  1. **With this smoke proxy, blur makes the detector see farther.**
+     Gaussian colour blur spreads the saturated red phone into neighbouring
+     pixels that still pass the red-dominance mask, so the count rises
+     (median ×1.22 at σ 1, ×1.27 at σ 1.5; higher in about 90 % of
+     samples) and the fitted range grows by 0.2–0.3 m. Only far, faint
+     phones lose pixels (all of them in 2 % of samples at σ 1.5). Depth
+     blur does not touch the colour image (its fit equals clear air). So
+     "more blur" never shortens the planner's range here. The requested
+     test "more blur never extends the range" is kept as a strict xfail
+     that documents this (`test_more_blur_never_extends_detection_range`).
+     This is a property of the E-9 proxy, not of real smoke (see E-9).
+  2. **Surface and angle matter at 2–2.5 m.** On furniture tops (seen more
+     obliquely from the 0.9 m camera, against brown upholstery) the hit
+     rate at 2 m is 0.50 vs. 0.89 on the floor; end-on phones (90°) 0.58
+     vs. 0.74 broadside. The pooled fit sits between them.
+  3. **Below ~1.25 m every sample passes every threshold** (≥ 100 px);
+     below 1.5 m every sample has ≥ 60 px. The count falls as about
+     d^−2.4.
+- **Planner.** `detection_model(blur_config)` returns the trial's entry
+  (key `none` or `<mode>_s<σ>_k<kernel>`); each fetch script prints it
+  (`Detection model (D-024, blur ...)`) and passes it to
+  `load_or_build_nbv` and `observed_visibility`, so expected visibility for
+  planning and the miss update use the same model. The robot is assumed to
+  know its trial's smoke level (the decision). The NBV cache now stores
+  camera-to-cell distances (format 3) and the probabilities are computed
+  from them at every load with the given model, so a cache can never hold
+  another condition's or an old calibration's parameters. A calibration
+  made for another camera, red mask or threshold range, or a blur condition
+  with no entry, stops the run with "re-run `python -m
+  wimp.calibrate_detection`".
+
+**Provisional choices made while implementing (need team confirmation).**
+
+| Choice | Now | Why | Alternatives |
+|---|---|---|---|
+| Threshold in the model | hit rate marginalised over the per-run threshold | One model per blur condition; the threshold is a per-run detector setting (D-016) that the planner does not otherwise see | The run's own threshold: the JSON already stores fits per threshold (clear air, full / zero: T = 20: 2.94 / 4.11 m; 40: 2.13 / 3.03; 60: 1.81 / 2.60; 80: 1.67 / 2.30; 100: 1.45 / 2.14). More accurate per run, but it lets the planner use detector internals |
+| `max_detect` | fitted plateau (1.0) capped at 0.95 | Keeps D-020's "a miss never zeroes a cell" | 1.0 as measured; lower, as a hedge against model error |
+| Surfaces | floor and furniture pooled in one fit | The form D-024 asked for; one parameter set per condition | Fit per surface (the planner knows each cell's height), or a model in distance and elevation angle |
+| Blur condition not calibrated | error | Never plan silently with the wrong range | Interpolate in σ; fall back to clear air |
+| Monotonicity | none; the fit follows the data | The measurement says blur extends the range with this proxy | Cap every blurred condition at the clear-air values, so the planner never assumes smoke helps |
+
+**Partial sightings (red pixels, but fewer than the run's threshold):
+measured; behaviour unchanged (team to decide).**
+
+Evidence:
+- *Calibration.* In clear air every unoccluded sample still had red pixels
+  out to 5 m (at least 2), and the 200 phone-hidden views had none under any
+  condition: in this room any red pixel is almost certainly the phone. The
+  count falls as about d^−2.4 (median 142 px at 1.5 m, 75 at 2 m, 39 at
+  2.5 m, 30 at 3 m, 15 at 4 m).
+- *The miss update ignores the count.* A look with 0 < n < T counts as a
+  miss and multiplies the belief of every cell it reached by (1 − P). At the
+  D-023 stall's first partial sighting (56 px against 58, 2.02 m from the
+  phone; 56 px is a typical count at 2 m, 10th percentile), P for the
+  phone's cell was 0.94 with the old model (belief × 0.06) and is 0.66
+  with the calibrated one (× 0.34). Over that run's seven partial looks
+  (18–56 px at 2.0–3.1 m) the product is about 4 × 10⁻⁶ with the old model
+  and 0.03 with the calibrated one (before normalisation). So the
+  calibrated range removes most of the over-trust, but a partial sighting
+  still counts as evidence *against* the phone being there.
+- *Batches below.* Partial sightings are common (before: 10 of 22 runs,
+  after: 13 of 22) and are usually followed by a detection 1–4 looks
+  later. The one failure (before, vision-only both σ 1.5, seed 0) had its
+  only partial sighting (87 px against 88, about 1.9 m) on its 27th look
+  and then ran out of steps.
+
+Options (not implemented; team to decide):
+- (a) **Approach on any red:** when 0 < n < T, locate the red pixels with
+  depth (`red_points_world` already does this) and go to a view at most
+  1.25 m from them, where every calibration sample passed every threshold.
+  Small and easy to explain; relies on there being no other red objects
+  (true here; the calibration's background check re-tests it per layout).
+- (b) **Count-aware belief update:** replace the binary miss by the
+  likelihood of the observed count: p(n | phone at c) from the calibration CSV
+  (log-normal around the d^−2.4 curve at c's distance) against p(n | phone not
+  in view) (≈ 0 for n > 0, from the background check, plus an explicit
+  false-positive rate). A partial sighting then raises the belief of the cells
+  that explain it. Principled Bayes and uses data we already have; more work,
+  and over-confident if the false-positive rate is set too low.
+- (c) **Keep as is** and first count, in the E-9 batch, how often a failure
+  follows a partial sighting.
+
+Suggested: (a) if partial sightings cause failures in E-9; (b) as the
+principled sensor model for the report (E-17).
+
+**Field of view (E-13): measured, not changed.** The rendered image is
+75.2° wide (intrinsics: 320 px, 60° vertical), the planning frustum 90°.
+Sweeping a broadside phone at 1.5 m across the image, the count halves at
+38.75° bearing and the last red pixel is at 40.5°: 77.5° in total, i.e.
+75.2° plus the phone's own half-width. Cells between about 38° and 45°
+off-axis are therefore scored as visible but never reached by the image.
+
+**Depth blur and the voxel map (the D-023 worry): measured, not changed.**
+Method: the 34 look poses of two before-batch runs (vision-only and
+audio-visual, seed 0, clear air) are rendered again, and voxel maps are
+built from the clear and from the depth-blurred images (clear map: 17,998
+occupied voxels). Planning effect: rays from 150 random candidate
+viewpoints to every cell in their frustum with p_range > 0 (71,864 rays
+open in the clear map).
+
+| Depth blur | Occupied where the clear map is free | ... and not next to any clear occupied voxel | Planning rays newly blocked | Mean change in expected transmission | Cells reached by a look (miss update): lost / gained |
+|---|---|---|---|---|---|
+| σ 0.5 | 1,038 | 349 | 11,334 (16 %) | −0.11 | 287 / 17 of 51,982 |
+| σ 1 | 3,048 | 1,743 | 22,231 (31 %) | −0.22 | 1,076 / 137 |
+| σ 1.5 | 3,959 | 2,289 | 25,890 (36 %) | −0.26 | 1,698 / 229 |
+
+Where they come from: the stowed arm and gripper fill about 6 % of every
+search image (4,700 of 76,800 pixels) at 0.3–0.6 m. Blur mixes their depth
+with the background metres behind, which puts points in mid-air in front of
+the robot. Those points are outside the robot's collision geometry, so
+D-023's self-mask keeps them, and with `SEARCH_MIN_HITS` = 1 each one makes a
+voxel occupied. 69–82 % of the pixels whose depth changes by more than
+10 cm are within 2 px of the robot. Dropping those pixels (σ 1.5) cuts the
+phantom voxels from 3,959 to 1,487 and the newly blocked rays from 25,890
+to 5,265 (7 %). So most of the planning effect is the robot's own arm, not
+smoke on the scene. For the miss update, blurred depth reaches slightly
+fewer cells (more cautious), and a few more (where blur pushes depth
+behind an edge: a little over-confident, 0.4 % of reached cells at σ 1.5).
+**Not an implementation bug** in the narrow sense: blur and the self-mask
+each do what was decided; their combination is the problem. Not changed.
+
+Options (team; they are D-023's own listed self-masking alternatives):
+- (a) drop pixels within the blur kernel's radius of robot pixels before
+  building the map (what the measurement did; small change);
+- (b) remove the robot in image space before blurring (render a robot-free
+  depth image or a label image);
+- (c) `SEARCH_MIN_HITS` = 2, which also filters scene-edge mixed pixels but
+  makes furniture seen once look see-through (D-023's reason for 1).
+
+Suggested: (a). Until then, E-9's depth and both conditions measure mostly
+this artefact on the planner side.
+
+**Before / after** (phone at (2.85, −0.3), yaw 20°; 5 seeds per row;
+default steps; skid-steer default; 4 runs in parallel in Docker; before =
+`d0b4e1e`, after = this change; time-to-grasp is the mean over successes):
+
+| | Before (`d0b4e1e`) | After (D-024) |
+|---|---|---|
+| Vision-only, clear: detected / success | 5 / 5, 5 / 5 | 5 / 5, 5 / 5 |
+| mean time-to-grasp | 86.1 s | 83.7 s |
+| views (seeds 0–4) | 24.4 (26, 22, 26, 26, 22) | 23.8 (25, 22, 25, 25, 22) |
+| wall time per trial | 67–68 s | 56–85 s |
+| Vision-only, both σ 1.5: detected / success | 4 / 5, 4 / 5 | **5 / 5, 5 / 5** |
+| mean time-to-grasp | 89.2 s | 88.6 s |
+| views | 27.4 (29 = the failure, then 27 × 4) | 23.0 (23 × 5) |
+| wall time per trial | 117–125 s (the failure: 25 s, search only) | 69–88 s |
+| Audio-visual, clear: detected / success | 5 / 5, 5 / 5 | 5 / 5, 5 / 5 |
+| mean time-to-grasp | 60.0 s | 59.2 s |
+| views | 7.4 (8, 5, 5, 10, 9) | 7.4 (5, 5, 11, 10, 6) |
+| wall time per trial | 46–60 s | 56–81 s |
+| Audio-visual, both σ 1.5: detected / success | 5 / 5, 5 / 5 | 5 / 5, 5 / 5 |
+| mean time-to-grasp | 58.2 s | 59.8 s |
+| views | 6.8 (6, 7, 4, 8, 9) | 6.6 (6, 7, 6, 9, 5) |
+| wall time per trial | 81–118 s | 40–60 s |
+
+Wall times mostly reflect which runs shared the machine; D-024 adds no
+per-step cost (the probabilities are computed once per run from the cached
+distances, about 0.3 s). The vision-only search is deterministic apart from
+each seed's threshold, so each vision-only row is one search path with five
+thresholds (as in D-023). Five seeds at one phone pose: this shows no
+regression and the σ 1.5 vision-only failure gone; it is not a comparison of
+the methods. All runs printed `BASE_MOTION ... "ok": true`.
+
+**Stall case** (audio-visual seed 1, phone (2.7, 0.2), yaw 135°, threshold
+58 px; the D-023 canary that saw the phone with 49–56 px from about 2 m and
+never got closer):
+- At the D-023 commit (car planner default) it stalled: 15 looks, 7 partial
+  sightings (18–56 px), not detected.
+- Same commit with only D-024 added (calibrated model, new cache): detected
+  on look 8 (108 px from (2.0, −1.5)), lifted, time-to-grasp 89.4 s. The
+  new range changes the view choice from the second look on, so this run
+  never reaches the stall poses: the stall is gone for this seed, but this
+  does not show that partial sightings are now handled.
+- Current code, before → after: `--car` 9 looks, 89.6 s → 6 looks, 50.3 s;
+  skid-steer 5 looks, 61.1 s → 5 looks, 59.1 s. Before, the car run saw
+  56 px from the stall pose (2.5, −2.0) and detected from (2.5, −1.5) next;
+  after, it saw 29 px from (1.5, −2.0) and detected (85 px) from (2.0, −1.5)
+  next.
+
+No run stalls after D-024. The mechanism (a partial sighting counts as a
+miss) is still there, about five times weaker; see the options above.
+Logs: the agent's scratchpad (`before/`, `after/`, `d023_stall.log`,
+`d023_d024_stall.log`), not committed.
 
 ## D-025 "Fraction of room explored before detection" metric ⏳ (decided 2026-12-03, not implemented)
 
@@ -892,6 +1157,13 @@ and phone within 3 cm of the pads).
   color, and both-channel blur at three sigma levels with one kernel size.
   The runner defaults to 50 paired trials per visual/audio-visual condition;
   report detection and grasp success, time-to-grasp, and viewpoints.
+  *Measured while calibrating (D-024), to keep in mind when reading E-9:*
+  with this proxy, colour blur **helps** the red-pixel detector (more red
+  pixels, range +0.2–0.3 m at σ 1–1.5), and depth blur only affects the
+  voxel map, mostly by turning the edges of the robot's own arm into
+  phantom obstacles. So the blur levels are not a "more smoke = harder"
+  axis for detection. Since D-024 the planner uses the calibrated range of
+  the trial's blur condition.
 - **E-5 Base planner on the unknown map** (OPEN-1): A* on the 2D projected
   voxel map vs. RRT-Connect against the voxel map.
 - **E-11 Audio noise sweep (D-021):** vary TDOA noise and echo probability to
@@ -903,7 +1175,8 @@ and phone within 3 cm of the pads).
   too. Fix the Reeds–Shepp families first (K-1), or the car loops.
 - **E-13 Search voxel map parameters (D-023):** `UNKNOWN_PASS_PROB`
   0.9 / 0.98 / 1.0, voxel size 0.05 / 0.1 / 0.2 m, and planning field of
-  view 90° vs. the camera's real ~75°. Also an "occlusion off" ablation
+  view 90° vs. the camera's real ~75° (measured in D-024: 75.2° from the
+  intrinsics, a phone is still counted up to 40.5° off-axis). Also an "occlusion off" ablation
   (`voxel_map=None` and the old miss update) to measure what D-023 adds.
   Report detection rate, viewpoints and time to detection. A first
   search-only check of the 75° field of view is in the K-1 table.
@@ -911,6 +1184,31 @@ and phone within 3 cm of the pads).
   (to match D-006's executed timing), `LOOK_TIME`, and a heading-change
   penalty or lookahead. Report time to detection, looks, yaw turned and
   distance (`BASE_MOTION`). First search-only numbers are in the K-1 table.
+- **E-15 Audio model tuned in one room, used in others (D-021, D-027)**
+  (added 2026-12-04, Jhanny). Calibrate the audio noise the robot assumes
+  in the reference room, then run method B in the randomized layouts
+  without re-tuning. Tests whether audio still helps when the robot's noise
+  model comes from a different room; the mismatch comes from the room
+  changing, not from a number we picked. Needs D-027, and the true noise
+  must actually depend on the room (see E-16) for this to show anything.
+- **E-16 Geometry-dependent audio error (D-021)** (added 2026-12-04,
+  Jhanny). Make the simulated error depend on the room: when the straight
+  line from phone to microphones passes through furniture, bias the
+  measurement toward a reflected path instead of adding only Gaussian
+  noise; the robot keeps assuming plain Gaussian noise. Compare method B
+  against method A with and without this, and report where audio-visual
+  falls below vision-only. Realistic failure mode of sound localization
+  (blocked direct path). Changes the sound model, Chenise's area: decide
+  the reflection model with her before implementing.
+- **E-17 Detection model variants (D-024).** The calibrated range model
+  is pooled over floor and furniture and marginalised over the per-run
+  threshold. Compare: (a) the run's own threshold (fits already in
+  `data/calibration/detection_range.json`, `by_threshold`); (b) per-surface
+  fits; (c) the count model n(d) ∝ d^−2.4 with log-normal scatter instead
+  of the piecewise-linear form (fixes the σ 1.5 tail); (d) a count-aware
+  belief update for partial sightings (D-024 options). Report detection
+  rate, looks and time to detection per E-9 condition. Re-run
+  `python -m wimp.calibrate_detection` on each D-027 layout first.
 
 ---
 

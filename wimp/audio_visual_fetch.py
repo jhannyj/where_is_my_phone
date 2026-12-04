@@ -56,6 +56,8 @@ from wimp.planning.planning_scene import PlanningScene
 from wimp.NBV_Selection import (
     ViewBans,
     apply_audio_likelihood,
+    blur_condition_key,
+    detection_model,
     load_or_build_nbv,
     observed_visibility,
     select_next_viewpoint,
@@ -229,8 +231,17 @@ def main():
     # Load cached NBV surface cells, viewpoints, and the map-independent part
     # of the detection matrix (or build once). Occlusion comes from the voxel
     # map built during the search (D-023).
+    # D-024: the detection-range model calibrated for this trial's blur
+    # condition (the robot is assumed to know its trial's smoke level).
+    detection = detection_model(blur_config)
+    print(
+        f"Detection model (D-024, blur {blur_condition_key(blur_config)}): "
+        f"full {detection.full_range:.2f} m, zero {detection.zero_range:.2f} m, "
+        f"max {detection.max_detect:.2f}",
+        flush=True,
+    )
     nbv_cache = os.path.join(scene.REPO_ROOT, "outputs", "nbv_cache.npz")
-    cells, viewpoints, P = load_or_build_nbv(nbv_cache)
+    cells, viewpoints, P = load_or_build_nbv(nbv_cache, detection=detection)
     print(f"NBV setup: {len(cells)} visible surface cells, {len(viewpoints)} viewpoints")
 # Choose phone pose (CLI override, random surface, or default)
     if args.phone:
@@ -384,7 +395,8 @@ def main():
 
         # Bayesian miss update with observed visibility at the actual pose:
         # only cells the depth image reached count as looked at (D-023).
-        b = update_after_observed_miss(b, observed_visibility(q_base, cells, view))
+        b = update_after_observed_miss(
+            b, observed_visibility(q_base, cells, view, detection=detection))
         # D-020: ban the views actually looked from (position and heading),
         # and the target after repeated failed tries to reach it.
         bans.looked(q_base, target=v, tried_to_reach=tried_to_reach)

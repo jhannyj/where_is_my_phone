@@ -86,9 +86,12 @@ the fact and need their authors to confirm.
   (shared collision checker), `planning/arm_planner.py`, `grasping/`
   (antipodal sampling, floating-gripper filter, IK / diff IK, base
   placement), `sim.py` (simulation + PD control), `drive_to_goal.py` and
-  `fetch_phone.py` (demos; fetch_phone = known-pose grasp-and-lift).
-  `planning/car_base_planner.py` + `reeds_shepp.py` (default car-like base
-  planner, D-022), `planning/conservative_base_map.py`.
+  `fetch_phone.py` (demos; fetch_phone = known-pose grasp-and-lift),
+  `calibrate_detection.py` (D-024: detector hit rate vs distance per blur
+  level -> the planner's detection range).
+  `planning/car_base_planner.py` + `reeds_shepp.py` (car-like base planner,
+  D-022, selected with `--car`; skid-steer is the default, D-028),
+  `planning/conservative_base_map.py`.
   `perception/` (red-pixel detector `zed_detector.py`, wrist RGB-D
   `wrist_camera.py` / `inspection.py`, TDOA `audio_sensor.py` /
   `audio_belief.py`). `NBV_Selection.py` + `grid_collisions.py` (belief grid
@@ -101,6 +104,9 @@ the fact and need their authors to confirm.
   (`blur.py` smoke proxy, `run_trials.py` experiment runner; each run prints
   a `TRIAL_METRICS {json}` line). Replays and outputs go to `outputs/`
   (gitignored).
+- `data/calibration/` — versioned calibration data the code loads
+  (`detection_range.json`), with its raw counts (CSV) and plot (PNG).
+  Regenerate with `python -m wimp.calibrate_detection`.
 - `tests/` — pytest tests.
 - `docs/DECISIONS.md` — algorithm decision log (see above).
 - `README.md` — environment setup (uv + Python 3.13 venv, `drake`,

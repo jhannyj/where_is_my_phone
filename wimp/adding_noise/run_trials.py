@@ -21,6 +21,10 @@ import numpy as np
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
 BLUR_MODES = ("color", "depth", "both")
+# Default blur levels (E-9). The planner's detection range is calibrated for
+# exactly these conditions (D-024, wimp/calibrate_detection.py).
+DEFAULT_SIGMAS = (0.5, 1.0, 1.5)
+DEFAULT_KERNEL_SIZE = 5
 METHOD_MODULES = {
     "visual": "wimp.visual_fetch",
     "audio_visual": "wimp.audio_visual_fetch",
@@ -225,8 +229,8 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=0, help="first paired trial seed")
     parser.add_argument("--steps", type=int, default=30, help="search-step limit per run")
     parser.add_argument("--timeout-s", type=float, default=900.0)
-    parser.add_argument("--kernel-size", type=int, default=5)
-    parser.add_argument("--sigmas", type=float, nargs="+", default=[0.5, 1.0, 1.5])
+    parser.add_argument("--kernel-size", type=int, default=DEFAULT_KERNEL_SIZE)
+    parser.add_argument("--sigmas", type=float, nargs="+", default=list(DEFAULT_SIGMAS))
     parser.add_argument("--modes", nargs="+", choices=BLUR_MODES, default=list(BLUR_MODES))
     parser.add_argument(
         "--methods",

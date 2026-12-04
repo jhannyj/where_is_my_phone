@@ -235,11 +235,14 @@ def test_rendered_view_occludes_table_and_keeps_its_belief(rendered, surface_cel
     # Planning: the couch now blocks the table; the floor in front is open.
     assert m.occluded(cam, cells).tolist() == [True, False]
     assert m.expected_transmission(cam, cells)[1] > 0.9
-    # The old model (no occlusion) would cross the table cell off.
-    p_old = nbv.visibility_matrix(POSE_WEST_OF_COUCH[None], cells)[0]
+    # The old model (no occlusion) would cross the table cell off. The table
+    # is 3.5 m away, so this uses the D-020 range model (detection out to
+    # 5 m): the calibrated clear-air range (D-024) is shorter.
+    d020 = nbv.DetectionModel(2.0, 5.0, 0.95)
+    p_old = nbv.visibility_matrix(POSE_WEST_OF_COUCH[None], cells, detection=d020)[0]
     assert p_old[0] > 0.3 and p_old[1] > 0.9
     # Observed visibility: only the floor cell was reached by the depth image.
-    p_seen = nbv.observed_visibility(POSE_WEST_OF_COUCH, cells, view)
+    p_seen = nbv.observed_visibility(POSE_WEST_OF_COUCH, cells, view, detection=d020)
     assert p_seen[0] == 0.0
     assert p_seen[1] == pytest.approx(p_old[1])
     b = np.array([0.5, 0.5])

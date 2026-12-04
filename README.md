@@ -189,6 +189,25 @@ success rates:
   --kernel-size 5 --steps 30
 ```
 
+**The planner knows the trial's blur level (D-024).** Each fetch run picks
+the viewpoint planner's detection-range model (full / zero detection range,
+maximum detection probability) for its `--blur-*` setting from
+`data/calibration/detection_range.json` and prints it (`Detection model
+(D-024, blur ...)`). Those values are measured, not guessed: regenerate them
+(about 5 minutes; needed after changing the camera, the red-pixel detector,
+the room, or to add a blur level) with
+
+```sh
+./docker_run.sh python -m wimp.calibrate_detection
+```
+
+It renders the search camera at many poses around the phone (floor and
+furniture tops, 0.6–5 m, several bearings and phone yaws, clear line of
+sight), counts red pixels under every blur condition, and writes
+`detection_counts.csv` (raw counts), `detection_range.json` (fitted
+parameters) and `detection_range.png` (hit rate vs distance with the fits).
+A run with a blur condition that was not calibrated stops with an error.
+
 The default experiment is intentionally substantial: use `--trials 1` or
 select one method/mode to smoke-test a configuration before starting all
 1,000 runs. The same seed and phone pose are reused across methods and blur
@@ -279,6 +298,7 @@ Enter in the terminal to quit.
 | `wimp/sim.py` | Physics simulation with joint PD control; `concat_base` joins base trajectories without yaw jumps. |
 | `wimp/visual_fetch.py`, `wimp/audio_visual_fetch.py`, `wimp/fetch_timeline.py` | The two search-and-fetch methods (A: vision only, B: audio + vision) and their shared execution timeline. |
 | `wimp/perception/zed_detector.py` | Rendered RGB red-pixel detector using a virtual stand-in at the NBV camera pose. |
+| `wimp/calibrate_detection.py`, `data/calibration/` | D-024: measures the detector's hit rate vs distance per blur condition and fits the planner's detection range; the fitted JSON is what the planner loads. |
 | `wimp/fetch_phone.py`, `wimp/drive_to_goal.py` | The demos above. |
 | `view_robot.py` | Robot model viewer. |
 | `tests/` | Unit tests. |

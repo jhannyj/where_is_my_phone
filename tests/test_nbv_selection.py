@@ -3,10 +3,12 @@
 These pin properties that must keep holding after the planned changes:
   * a real ray-cast `occluded()` (done in D-023: ray casts through the search
     voxel map; without a map nothing is occluded, see test_search_voxel_map.py),
-  * linking the `SMOKE` factor to the blur level.
-So they never assert that nothing is occluded or that smoke is a plain
-multiplier; they assert shapes, bounds, frustum/range behaviour, and that
-cells in plain view with nothing in between keep their clear-air values.
+  * linking the detection model to the blur level (done in D-024: the range
+    falloff is calibrated per blur condition, see
+    test_detection_calibration.py; the old SMOKE multiplier is gone).
+So they never assert that nothing is occluded; they assert shapes, bounds,
+frustum/range behaviour, and that cells in plain view with nothing in between
+follow the (calibrated) linear range model.
 """
 
 import os
@@ -21,11 +23,15 @@ from wimp import NBV_Selection as nbv
 # wall at y = 5 (bookshelves start at x ~ 0.1, lamp at x ~ 4.6).
 POSE_EAST = np.array([-3.5, 0.0, 0.0])
 POSE_NORTH = np.array([-3.5, 0.0, np.pi / 2])
+# The uncalibrated D-020 model (full 2 m, zero 5 m), for tests of the
+# frustum / falloff mechanics that need detection out to 5 m.
+D020 = nbv.DetectionModel(2.0, 5.0, 0.95)
 
 
 def _expected_clear(range_m):
-    return nbv.MAX_DETECT * np.clip(
-        (nbv.ZERO_RANGE - range_m) / (nbv.ZERO_RANGE - nbv.FULL_RANGE), 0.0, 1.0
+    m = nbv.detection_model()
+    return m.max_detect * np.clip(
+        (m.zero_range - range_m) / (m.zero_range - m.full_range), 0.0, 1.0
     )
 
 
@@ -117,27 +123,35 @@ def test_visibility_matrix_shape_dtype_and_bounds(surface_cells):
 
 
 def test_plain_view_floor_cells_have_full_detection_probability():
-    # Floor 1.2-1.5 m ahead of the camera: in frustum, range < FULL_RANGE.
+    # Floor 1.3-1.5 m from the camera: in frustum, range < full_range (of
+    # the D-020 model given here; the calibrated clear-air value is tested
+    # in test_range_falloff_in_open_air_matches_linear_model).
     cells = np.array([[-2.0, 0.0, 0.0], [-2.3, 0.2, 0.0]])
-    P = nbv.visibility_matrix(POSE_EAST, cells, smoke=1.0)
-    np.testing.assert_allclose(P, nbv.MAX_DETECT, atol=1e-12)
+    P = nbv.visibility_matrix(POSE_EAST, cells, detection=D020)
+    np.testing.assert_allclose(P, D020.max_detect, atol=1e-12)
 
 
 def test_range_falloff_in_open_air_matches_linear_model():
     # Points straight ahead (+y) at camera height: 20 deg above the optical
     # axis (inside VFOV/2 = 30 deg), nothing between camera and point.
     cam = nbv.camera_frames(POSE_NORTH)[0][0]
-    ranges = np.array([0.6, 1.0, 1.9, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5])
+    ranges = np.array([0.6, 1.0, 1.5, 1.9, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5])
     cells = np.column_stack([
         np.full(len(ranges), cam[0]), cam[1] + ranges, np.full(len(ranges), cam[2])
     ])
-    P = nbv.visibility_matrix(POSE_NORTH, cells, smoke=1.0)[0]
+    m = nbv.detection_model()          # calibrated clear air (D-024)
+    P = nbv.visibility_matrix(POSE_NORTH, cells)[0]
     np.testing.assert_allclose(P, _expected_clear(ranges), atol=1e-9)
-    # Full detection up to 2 m, strictly decreasing after, never negative.
-    assert np.all(P[ranges <= nbv.FULL_RANGE] == pytest.approx(nbv.MAX_DETECT))
-    beyond = P[ranges > nbv.FULL_RANGE]
-    assert np.all(np.diff(beyond) < 0)
-    assert np.all(beyond > 0)
+    # Full detection up to full_range, strictly decreasing until zero_range,
+    # zero after, never negative.
+    assert np.all(P[ranges <= m.full_range] == pytest.approx(m.max_detect))
+    ramp = P[(ranges > m.full_range) & (ranges < m.zero_range)]
+    assert np.all(np.diff(ramp) < 0) and np.all(ramp > 0)
+    assert np.all(P[ranges >= m.zero_range] == 0)
+    # The same mechanics with the D-020 model (detection out to 5 m).
+    P_old = nbv.visibility_matrix(POSE_NORTH, cells, detection=D020)[0]
+    np.testing.assert_allclose(P_old, D020.p_range(ranges), atol=1e-9)
+    assert np.all(P_old[ranges > 2.0] > 0)
 
 
 def test_zero_outside_frustum_and_range():
@@ -150,7 +164,7 @@ def test_zero_outside_frustum_and_range():
         [cam[0], cam[1] + 5.5, cam[2]],       # beyond FAR
         [cam[0], cam[1] + 1.0, cam[2] - 5.0], # far below VFOV
     ])
-    P = nbv.visibility_matrix(POSE_NORTH, cells, smoke=1.0)
+    P = nbv.visibility_matrix(POSE_NORTH, cells, detection=D020)
     np.testing.assert_array_equal(P, 0.0)
 
 
@@ -159,28 +173,44 @@ def test_cells_beyond_zero_range_are_never_detected(surface_cells):
     vps = np.column_stack([
         rng.uniform(-4, 4, 20), rng.uniform(-4, 4, 20), rng.uniform(-np.pi, np.pi, 20)
     ])
+    m = nbv.detection_model()
     P = nbv.visibility_matrix(vps, surface_cells)
     pos = nbv.camera_frames(vps)[0]
     rng_m = np.linalg.norm(surface_cells[None, :, :] - pos[:, None, :], axis=2)
-    assert np.all(P[rng_m >= nbv.ZERO_RANGE] == 0)
+    assert np.all(P[rng_m >= m.zero_range] == 0)
+    assert np.all(nbv.visibility_matrix(vps, surface_cells, detection=D020)[rng_m >= 5.0] == 0)
 
 
-def test_less_clear_air_never_increases_detection():
+def test_shorter_detection_range_never_increases_detection():
     cells = np.array([[-2.0, 0.0, 0.0], [-1.0, 0.3, 0.0], [-3.5, 3.0, 0.9]])
     vps = np.array([POSE_EAST, POSE_NORTH])
-    clear = nbv.visibility_matrix(vps, cells, smoke=1.0)
-    smoky = nbv.visibility_matrix(vps, cells, smoke=0.5)
-    assert np.all(smoky <= clear + 1e-12)
-    assert np.all(smoky >= 0)
-    assert smoky.max() < clear.max()
+    long_range = nbv.visibility_matrix(vps, cells, detection=D020)
+    short = nbv.visibility_matrix(vps, cells, detection=nbv.DetectionModel(1.0, 2.5, 0.95))
+    assert np.all(short <= long_range + 1e-12)
+    assert np.all(short >= 0)
+    assert short.max() < long_range.max() or (short < long_range - 1e-9).any()
 
 
-def test_default_smoke_is_clear_air():
-    cells = np.array([[-2.0, 0.0, 0.0]])
+def test_default_detection_model_is_calibrated_clear_air():
+    from wimp.adding_noise.blur import RgbdBlurConfig
+
+    cells = np.array([[-2.0, 0.0, 0.0], [-1.0, 0.3, 0.0]])
+    clear = nbv.detection_model(RgbdBlurConfig())
+    assert nbv.detection_model() == clear
     np.testing.assert_allclose(
         nbv.visibility_matrix(POSE_EAST, cells),
-        nbv.visibility_matrix(POSE_EAST, cells, smoke=1.0),
+        nbv.visibility_matrix(POSE_EAST, cells, detection=clear),
     )
+
+
+def test_detection_model_validates_parameters():
+    with pytest.raises(ValueError):
+        nbv.DetectionModel(3.0, 2.0)
+    with pytest.raises(ValueError):
+        nbv.DetectionModel(1.0, 2.0, 0.0)
+    m = nbv.DetectionModel(1.0, 3.0, 0.9)
+    np.testing.assert_allclose(m.p_range(np.array([0.5, 1.0, 2.0, 3.0, np.inf])),
+                               [0.9, 0.9, 0.45, 0.0, 0.0])
 
 
 # ------------------------------------------------------------ travel_time
@@ -423,9 +453,10 @@ def test_load_or_build_nbv_builds_caches_and_reloads(tmp_path, monkeypatch):
     c1, v1, P1 = nbv.load_or_build_nbv(path)
     assert os.path.exists(path)
     assert calls == {"cells": 1, "vps": 1}
-    # Only cells seen from some viewpoint are kept, P columns match.
+    # Only cells inside some viewpoint's frustum (within camera range) are
+    # kept, P columns match.
     assert P1.shape == (len(v1), len(c1))
-    assert np.all(P1.max(axis=0) > 0)
+    assert np.all(np.isfinite(nbv.frustum_range_matrix(v1, c1)).any(axis=0))
     assert len(c1) < len(cells)  # (4, 4, 0) is far outside both views
     assert P1.dtype == np.float32
     c2, v2, P2 = nbv.load_or_build_nbv(path)
@@ -436,12 +467,12 @@ def test_load_or_build_nbv_builds_caches_and_reloads(tmp_path, monkeypatch):
 
 
 def test_on_disk_nbv_cache_matches_current_visibility_model():
-    """outputs/nbv_cache.npz holds the map-independent part of P (frustum x
-    range x MAX_DETECT x SMOKE; occlusion is applied online, D-023). It is
-    versioned: load_or_build_nbv only uses it if its stored key equals
-    nbv_cache_key() (a hash of NBV_Selection.py, the cell generator, the
-    collision model and the scene files), otherwise it rebuilds it. A cache
-    with the current key must match the current model."""
+    """outputs/nbv_cache.npz holds the in-frustum camera-to-cell distances R
+    (D-024; the calibrated range falloff is applied on load, occlusion
+    online, D-023). It is versioned: load_or_build_nbv only uses it if its
+    stored key equals nbv_cache_key() (a hash of NBV_Selection.py, the cell
+    generator, the collision model and the scene files), otherwise it
+    rebuilds it. A cache with the current key must match the current model."""
     from wimp import scene
 
     path = os.path.join(scene.REPO_ROOT, "outputs", "nbv_cache.npz")
@@ -451,14 +482,19 @@ def test_on_disk_nbv_cache_matches_current_visibility_model():
     if "key" not in data.files or str(data["key"]) != nbv.nbv_cache_key():
         pytest.skip("on-disk NBV cache is stale; load_or_build_nbv rebuilds it "
                     "(test_stale_or_legacy_nbv_cache_is_rebuilt_not_used)")
-    cells, vps, P = data["cells"], data["viewpoints"], data["P"]
+    cells, vps, R = data["cells"], data["viewpoints"], data["R"]
+    assert "P" not in data.files  # no detection parameters in the cache
     rng = np.random.default_rng(6)
     idx = rng.choice(len(vps), size=min(40, len(vps)), replace=False)
-    fresh = nbv.visibility_matrix(vps[idx], cells)
+    fresh = nbv.frustum_range_matrix(vps[idx], cells)
+    np.testing.assert_array_equal(np.isinf(R[idx]), np.isinf(fresh))
     np.testing.assert_allclose(
-        P[idx], fresh, atol=1e-6,
-        err_msg=f"NBV cache {path} has the current key but a different P",
+        R[idx][np.isfinite(fresh)], fresh[np.isfinite(fresh)], atol=1e-5,
+        err_msg=f"NBV cache {path} has the current key but a different R",
     )
+    np.testing.assert_allclose(
+        nbv._apply_detection(R[idx], nbv.detection_model()),
+        nbv.visibility_matrix(vps[idx], cells), atol=1e-6)
 
 
 @pytest.mark.parametrize("stored_key", [None, "not-the-current-key"])
@@ -486,6 +522,31 @@ def test_stale_or_legacy_nbv_cache_is_rebuilt_not_used(tmp_path, monkeypatch, st
     assert str(np.load(path)["key"]) == nbv.nbv_cache_key()
     nbv.load_or_build_nbv(path)
     assert calls["n"] == 1  # now current: loaded, not rebuilt
+
+
+def test_load_or_build_nbv_applies_the_given_detection_model(tmp_path, monkeypatch):
+    """D-024: one cache serves every blur condition, and P always reflects
+    the detection model passed in (never parameters stored in the cache)."""
+    cells = np.array([[-2.0, 0.0, 0.0], [-3.5, 3.0, 0.9], [-1.0, 0.3, 0.0]])
+    vps = np.array([POSE_EAST, POSE_NORTH])
+    calls = {"n": 0}
+
+    def fake_cells():
+        calls["n"] += 1
+        return cells
+
+    monkeypatch.setattr(nbv, "make_cells", fake_cells)
+    monkeypatch.setattr(nbv, "make_viewpoints", lambda: vps)
+    path = str(tmp_path / "nbv.npz")
+    short = nbv.DetectionModel(0.5, 2.0, 0.9)
+    c1, v1, P_long = nbv.load_or_build_nbv(path, detection=D020)
+    c2, v2, P_short = nbv.load_or_build_nbv(path, detection=short)
+    assert calls["n"] == 1                       # built once, reused
+    assert "P" not in np.load(path).files and "R" in np.load(path).files
+    np.testing.assert_array_equal(c1, c2)
+    np.testing.assert_allclose(P_long, nbv.visibility_matrix(v1, c1, detection=D020), atol=1e-6)
+    np.testing.assert_allclose(P_short, nbv.visibility_matrix(v1, c1, detection=short), atol=1e-6)
+    assert (P_short < P_long - 1e-3).any()
 
 
 def test_nbv_cache_key_depends_on_model_files(tmp_path, monkeypatch):

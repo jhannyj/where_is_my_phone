@@ -116,19 +116,28 @@ def small_nbv():
     return cells[seen], vps, P[:, seen]
 
 
-def _patch_pipeline(module, monkeypatch, small_nbv):
+loaded = []  # detection models the pipeline asked load_or_build_nbv for
+
+
+def _patch_pipeline(module, monkeypatch, small_nbv, extra_args=()):
     FakeDetector.instances.clear()
     SpyMap.instances.clear()
     monkeypatch.setattr(module, "PlanningScene", FakePlanningScene)
     monkeypatch.setattr(module, "CarBasePlanner", lambda *a, **k: object())
     monkeypatch.setattr(module, "BasePlanner", lambda *a, **k: object())
-    monkeypatch.setattr(module, "load_or_build_nbv", lambda path: small_nbv)
+    loaded.clear()
+
+    def fake_load(path, detection=None):
+        loaded.append(detection)
+        return small_nbv
+
+    monkeypatch.setattr(module, "load_or_build_nbv", fake_load)
     monkeypatch.setattr(module, "VirtualZedRedPixelDetector", FakeDetector)
     monkeypatch.setattr(module, "SearchVoxelMap", SpyMap)
     monkeypatch.setattr(module, "step_toward", fake_step_toward)
     monkeypatch.setattr(sys, "argv", [
         module.__name__, "--seed", "0", "--steps", str(STEPS),
-        "--phone", "2.85", "-0.3", "20", "--html", "",
+        "--phone", "2.85", "-0.3", "20", "--html", "", *extra_args,
     ])
 
 
@@ -198,3 +207,39 @@ def test_audio_visual_pipeline_updates_map_every_step_and_keeps_audio(
     # Audio update unchanged: one TDOA measurement at the start of every step.
     assert len(listens) == STEPS
     assert out.count("(audio)") == STEPS
+
+
+@pytest.mark.parametrize("module_name", ["wimp.visual_fetch", "wimp.audio_visual_fetch"])
+@pytest.mark.parametrize("blur_args, blur", [
+    ([], ("none", 0.0, 5)),
+    (["--blur-mode", "both", "--blur-sigma", "1.5", "--blur-kernel-size", "5"], ("both", 1.5, 5)),
+    (["--blur-mode", "color", "--blur-sigma", "0.5"], ("color", 0.5, 5)),
+    (["--blur-mode", "depth", "--blur-sigma", "1.0"], ("depth", 1.0, 5)),
+])
+def test_pipeline_uses_detection_model_of_its_blur_condition(
+        module_name, blur_args, blur, monkeypatch, capsys, small_nbv):
+    """D-024: the planner's P (load_or_build_nbv) and the miss update
+    (observed_visibility) both use the calibrated model of the trial's blur."""
+    import importlib
+
+    from wimp.adding_noise.blur import RgbdBlurConfig
+
+    module = importlib.import_module(module_name)
+    _patch_pipeline(module, monkeypatch, small_nbv, extra_args=blur_args)
+    seen = []
+    real_observed = nbv.observed_visibility
+
+    def spy_observed(pose, cells, view, detection=None):
+        seen.append(detection)
+        return real_observed(pose, cells, view, detection=detection)
+
+    monkeypatch.setattr(module, "observed_visibility", spy_observed)
+    out = _run_search(module, capsys)
+    mode, sigma, k = blur
+    config = RgbdBlurConfig() if mode == "none" else RgbdBlurConfig(mode, sigma, k)
+    expected = nbv.detection_model(config)
+    assert loaded == [expected]
+    # One miss update per look, all with the same model.
+    assert len(seen) == out.count("(look)") >= 2
+    assert all(d == expected for d in seen)
+    assert f"blur {nbv.blur_condition_key(config)}" in out

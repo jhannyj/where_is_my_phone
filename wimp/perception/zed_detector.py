@@ -164,6 +164,15 @@ class VirtualZedRedPixelDetector:
         self.q_template = plant.GetPositions(self.plant_context).copy()
         self.camera_context = self.camera.GetMyContextFromRoot(self.context)
 
+    def set_phone_pose(self, X_WP: RigidTransform) -> None:
+        """Move the phone for later renders (used by the D-024 calibration,
+        wimp/calibrate_detection.py, to render many phone poses with one
+        diagram)."""
+        phone_body = self.plant.GetBodyByName("phone_link")
+        self.plant.SetPositions(self.plant_context, self.q_template)
+        self.plant.SetFreeBodyPose(self.plant_context, phone_body, X_WP)
+        self.q_template = self.plant.GetPositions(self.plant_context).copy()
+
     def count_red_pixels(self, q_base: np.ndarray, q_arm: np.ndarray) -> int:
         """Set the robot pose, render one RGB frame, and count masked red pixels."""
         image, _, _ = self._capture(q_base, q_arm, include_depth=False)
@@ -228,6 +237,15 @@ class VirtualZedRedPixelDetector:
         )
         X_WCamera = X_WChassis @ self.X_ChassisCamera
         return color, depth, X_WCamera
+
+    def render(self, q_base: np.ndarray, q_arm: np.ndarray):
+        """One RGB-D frame after this detector's blur: (color (H, W, C)
+        array, depth (H, W) array in m, X_WCamera)."""
+        color, depth, X_WCamera = self._capture(q_base, q_arm, include_depth=True)
+        depth = np.asarray(depth, dtype=float)
+        if depth.ndim == 3 and depth.shape[2] == 1:
+            depth = depth[:, :, 0]
+        return np.asarray(color), depth, X_WCamera
 
     def look(self, q_base: np.ndarray, q_arm: np.ndarray) -> SearchView:
         """Render one RGB-D frame: red-pixel detection plus the depth image

@@ -16,6 +16,11 @@ Test commands (Intel Mac, Drake only in Docker; docker CLI is in
 - If port 7000 is taken by an open `--wait` run, use
   `docker run --rm -v "$PWD":/work -v wimp-drake-cache:/root/.cache wimp-drake <cmd>`.
 
+**Review gate (Jhanny, 2026-12-04):** after each agent, before committing or
+starting the next one, give Jhanny a concise summary (problem it set out to
+solve, how it solved it, what should look different) with the commands or
+files to see it, and wait for their confirmation.
+
 ## Status
 
 | # | Agent | Scope | Status |
@@ -23,7 +28,7 @@ Test commands (Intel Mac, Drake only in Docker; docker CLI is in
 | 1 | Tests | regression suite | done (in 67cd8c1) |
 | 2 | Voxel map | D-023 | done (in 67cd8c1) |
 | 3 | Motion | D-028 skid-steer default; car-planner time budget (K-3); heading wind-up / fast spin / grasp miss (K-2); measure circling (K-1); view banning only when actually looked from | done |
-| 4 | Detection + smoke | D-024: detector hit rate vs distance per blur level (incl. clear air), fit planner detection range; fixes robot stalling ~2.4 m away below the red-pixel threshold | **running** (started 2026-12-04) |
+| 4 | Detection + smoke | D-024: detector hit rate vs distance per blur level (incl. clear air), fit planner detection range; fixes robot stalling ~2.4 m away below the red-pixel threshold | done |
 | 5 | Metrics + runner | D-025 explored metrics (cells headline, belief-weighted, per-view curve, voxel known-fraction); D-026 collision fields + strict success, keep lift-only success; K-4 Meshcat port clash in `run_trials`; randomize robot start pose per seed (all seeds currently share one search path) | pending |
 | 6 | Scenes | D-027 randomized layouts + current room as reference, phone on any reachable surface; then green the slow end-to-end suite, update scene-specific tests, re-run D-024 calibration | pending |
 
