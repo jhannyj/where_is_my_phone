@@ -1,0 +1,31 @@
+WARNING:drake://Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/models/zed_camera.sdf:21: warning: Ignoring unsupported SDFormat element in link: sensor
+INFO:drake:Allocating contexts to support implicit context parallelism 11
+WARNING:drake://Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/models/zed_camera.sdf:21: warning: Ignoring unsupported SDFormat element in link: sensor
+NBV setup: 10415 visible surface cells, 2334 viewpoints
+Virtual ZED red-pixel threshold: 78 (configured range (20, 100))
+
+=== Phase 1: Audio-Visual Grid-First NBV Search ===
+Step  0 (grid) : targeting Grid 3 (audio prob=99.2%)
+Step  0 (audio): est=[2.58 4.18 0.  ] | err=4.22 m
+Step  0 (look) : Grid 3 | pose=[-1.97  0.95  0.56] | red_pixels=0 / 78 | found=False
+Step  1 (audio): est=[2.62 3.67 0.  ] | err=3.71 m
+Step  1 (look) : Grid 3 | pose=[-0.45  1.91  0.56] | red_pixels=0 / 78 | found=False
+Step  2 (audio): est=[2.92 0.11 0.21] | err=0.28 m
+Step  2 (look) : Grid 3 | pose=[ 0.  2. -0.] | red_pixels=0 / 78 | found=False
+Step  3 (audio): est=[ 2.96 -0.13  0.12] | err=0.37 m
+Step  3 (look) : Grid 3 | pose=[-0.    2.   -0.79] | red_pixels=0 / 78 | found=False
+Step  4 (audio): est=[ 3.46 -0.19  0.01] | err=0.66 m
+Step  4 (look) : Grid 3 | pose=[ 0.5   1.5  -0.79] | red_pixels=14 / 78 | found=False
+Step  5 (audio): est=[ 3.98 -0.35  0.01] | err=1.12 m
+Step  5 (look) : Grid 3 | pose=[0.5 1.5 0. ] | red_pixels=6 / 78 | found=False
+Step  6 (audio): est=[ 4.02 -0.51  0.  ] | err=1.21 m
+Step  6 (look) : Grid 3 | pose=[1.  1.5 0. ] | red_pixels=0 / 78 | found=False
+Step  7 (grid) : targeting Grid 1 (audio prob=98.1%)
+Step  7 (audio): est=[ 4.19 -0.58  0.  ] | err=1.39 m
+Step  7 (look) : Grid 1 | pose=[1.5 1.5 0. ] | red_pixels=0 / 78 | found=False
+Step  8 (audio): est=[ 3.65 -0.57  0.09] | err=0.94 m
+Step  8 (look) : Grid 1 | pose=[2.  1.5 5.5] | red_pixels=127 / 78 | found=True
+Red-pixel threshold reached; stopping NBV and using detection-view depth.
+
+=== Phase 2: RGB-D-directed wrist-camera inspection ===
+[P2] Search-view RGB-D: 127 red depth points; approach location=[3.009 0.029 0.468]

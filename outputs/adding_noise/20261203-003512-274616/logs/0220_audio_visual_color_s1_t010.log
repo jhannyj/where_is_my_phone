@@ -1,0 +1,68 @@
+WARNING:drake://Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/models/zed_camera.sdf:21: warning: Ignoring unsupported SDFormat element in link: sensor
+INFO:drake:Allocating contexts to support implicit context parallelism 11
+WARNING:drake://Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/models/zed_camera.sdf:21: warning: Ignoring unsupported SDFormat element in link: sensor
+NBV setup: 10415 visible surface cells, 2334 viewpoints
+Virtual ZED red-pixel threshold: 54 (configured range (20, 100))
+
+=== Phase 1: Audio-Visual Grid-First NBV Search ===
+Step  0 (grid) : targeting Grid 3 (audio prob=54.8%)
+Step  0 (audio): est=[0.67 1.58 0.  ] | err=2.96 m
+Step  0 (look) : Grid 3 | pose=[-3.5  0.   0. ] | red_pixels=0 / 54 | found=False
+Step  1 (audio): est=[ 2.68 -0.92  0.02] | err=0.89 m
+Step  1 (look) : Grid 3 | pose=[-1.75  0.44  0.24] | red_pixels=0 / 54 | found=False
+Step  2 (grid) : targeting Grid 1 (audio prob=96.5%)
+Step  2 (audio): est=[ 3.08 -0.62  0.97] | err=0.65 m
+Step  2 (look) : Grid 1 | pose=[-1.   0.5 -0. ] | red_pixels=0 / 54 | found=False
+Step  3 (audio): est=[ 4.75 -0.44  1.14] | err=1.90 m
+Step  3 (look) : Grid 1 | pose=[ 0.25 -0.8  -0.8 ] | red_pixels=0 / 54 | found=False
+Step  4 (audio): est=[ 4.42 -0.62  0.21] | err=1.51 m
+Step  4 (look) : Grid 1 | pose=[ 0.28 -1.12  4.81] | red_pixels=0 / 54 | found=False
+Step  5 (audio): est=[ 3.22 -0.29  0.12] | err=0.42 m
+Step  5 (look) : Grid 1 | pose=[ 0.5  -1.5   6.28] | red_pixels=0 / 54 | found=False
+Step  6 (audio): est=[ 2.19 -0.27  0.41] | err=0.80 m
+Step  6 (look) : Grid 1 | pose=[ 0.5  -1.5   7.07] | red_pixels=17 / 54 | found=False
+Step  7 (audio): est=[ 2.38 -0.17  0.19] | err=0.67 m
+Step  7 (look) : Grid 1 | pose=[ 0.   -2.    7.07] | red_pixels=0 / 54 | found=False
+Step  8 (audio): est=[ 2.5  -0.1   0.41] | err=0.50 m
+Step  8 (look) : Grid 1 | pose=[ 0.   -2.    6.28] | red_pixels=0 / 54 | found=False
+Step  9 (audio): est=[2.77 0.03 0.21] | err=0.41 m
+Step  9 (look) : Grid 1 | pose=[-0.5  -2.    6.28] | red_pixels=0 / 54 | found=False
+Step 10 (audio): est=[ 2.28 -0.12  0.43] | err=0.72 m
+Step 10 (look) : Grid 1 | pose=[-0.5  -2.    7.07] | red_pixels=0 / 54 | found=False
+Step 11 (audio): est=[2.6  0.01 0.44] | err=0.45 m
+Step 11 (look) : Grid 1 | pose=[ 0.   -1.5   7.07] | red_pixels=0 / 54 | found=False
+Step 12 (audio): est=[2.72 0.14 0.41] | err=0.45 m
+Step 12 (look) : Grid 1 | pose=[ 0.   -1.5   6.28] | red_pixels=0 / 54 | found=False
+Step 13 (audio): est=[3.07 0.16 0.33] | err=0.40 m
+Step 13 (look) : Grid 1 | pose=[-0.5  -1.5   6.28] | red_pixels=0 / 54 | found=False
+Step 14 (audio): est=[3.47 0.35 0.14] | err=0.81 m
+Step 14 (look) : Grid 1 | pose=[-0.5  -1.5   7.07] | red_pixels=0 / 54 | found=False
+Step 15 (audio): est=[3.36 0.24 0.23] | err=0.63 m
+Step 15 (look) : Grid 1 | pose=[-0.   -1.    7.07] | red_pixels=0 / 54 | found=False
+Step 16 (grid) : targeting Grid 3 (audio prob=95.8%)
+Step 16 (audio): est=[3.8  0.46 0.05] | err=1.13 m
+Step 16 (look) : Grid 3 | pose=[ 0.5  -0.5   7.07] | red_pixels=0 / 54 | found=False
+Step 17 (audio): est=[4.11 0.63 0.01] | err=1.48 m
+Step 17 (look) : Grid 3 | pose=[ 0.5  -0.5   6.28] | red_pixels=0 / 54 | found=False
+Step 18 (audio): est=[4.33 0.76 0.  ] | err=1.72 m
+Step 18 (look) : Grid 3 | pose=[0.14 0.43 1.94] | red_pixels=0 / 54 | found=False
+Step 19 (audio): est=[4.33 0.76 0.  ] | err=1.72 m
+Step 19 (look) : Grid 3 | pose=[1.05 1.98 1.04] | red_pixels=0 / 54 | found=False
+Step 20 (audio): est=[3.71 0.43 0.06] | err=1.05 m
+Step 20 (look) : Grid 3 | pose=[1.5  2.   6.28] | red_pixels=0 / 54 | found=False
+Step 21 (audio): est=[3.   0.19 0.45] | err=0.40 m
+Step 21 (look) : Grid 3 | pose=[1.5 2.  5.5] | red_pixels=41 / 54 | found=False
+Step 22 (audio): est=[2.91 0.1  0.45] | err=0.32 m
+Step 22 (look) : Grid 3 | pose=[1.5  2.   4.71] | red_pixels=39 / 54 | found=False
+Step 23 (audio): est=[2.97 0.14 0.45] | err=0.35 m
+Step 23 (look) : Grid 3 | pose=[1.5  2.5  4.71] | red_pixels=38 / 54 | found=False
+Step 24 (audio): est=[2.92 0.11 0.45] | err=0.33 m
+Step 24 (look) : Grid 3 | pose=[1.5 2.5 5.5] | red_pixels=27 / 54 | found=False
+Step 25 (audio): est=[2.89 0.08 0.45] | err=0.31 m
+Step 25 (look) : Grid 3 | pose=[2.  2.  5.5] | red_pixels=42 / 54 | found=False
+Step 26 (audio): est=[2.86 0.07 0.45] | err=0.31 m
+Step 26 (look) : Grid 3 | pose=[2.   2.   4.71] | red_pixels=68 / 54 | found=True
+Red-pixel threshold reached; stopping NBV and using detection-view depth.
+
+=== Phase 2: RGB-D-directed wrist-camera inspection ===
+[P2] Search-view RGB-D: 68 red depth points; approach location=[ 2.97  -0.177  0.467]

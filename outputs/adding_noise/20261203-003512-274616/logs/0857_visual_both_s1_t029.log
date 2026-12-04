@@ -1,0 +1,42 @@
+WARNING:drake://Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/models/zed_camera.sdf:21: warning: Ignoring unsupported SDFormat element in link: sensor
+INFO:drake:Allocating contexts to support implicit context parallelism 11
+WARNING:drake://Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/models/zed_camera.sdf:21: warning: Ignoring unsupported SDFormat element in link: sensor
+NBV setup: 10415 visible surface cells, 2334 viewpoints
+Virtual ZED red-pixel threshold: 73 (configured range (20, 100))
+
+=== Phase 1: Purely Visual Grid-First NBV Search ===
+Step  0 (grid) : targeting Grid 0 (remaining belief=24.0%)
+Step  0 (look) : Grid 0 | pose=[-3.5  -0.   -0.79] | red_pixels=0 / 73 | found=False
+Step  1 (look) : Grid 0 | pose=[-3.5   0.   -1.57] | red_pixels=0 / 73 | found=False
+Step  2 (look) : Grid 0 | pose=[-3.5  -0.5  -1.57] | red_pixels=0 / 73 | found=False
+Step  3 (look) : Grid 0 | pose=[-3.5  -0.5  -0.79] | red_pixels=0 / 73 | found=False
+Step  4 (look) : Grid 0 | pose=[-3.   -1.   -0.79] | red_pixels=0 / 73 | found=False
+Step  5 (look) : Grid 0 | pose=[-3.   -1.   -1.57] | red_pixels=0 / 73 | found=False
+Step  6 (look) : Grid 0 | pose=[-2.5   0.   -2.36] | red_pixels=0 / 73 | found=False
+Step  7 (grid) : targeting Grid 2 (remaining belief=31.4%)
+Step  7 (look) : Grid 2 | pose=[-2.5  -0.   -3.93] | red_pixels=0 / 73 | found=False
+Step  8 (look) : Grid 2 | pose=[-2.5   0.   -4.71] | red_pixels=0 / 73 | found=False
+Step  9 (look) : Grid 2 | pose=[-2.5  0.  -5.5] | red_pixels=0 / 73 | found=False
+Step 10 (look) : Grid 2 | pose=[ -2.5   0.5 -11. ] | red_pixels=0 / 73 | found=False
+Step 11 (look) : Grid 2 | pose=[ -2.5   1.  -11. ] | red_pixels=0 / 73 | found=False
+Step 12 (look) : Grid 2 | pose=[ -2.5   1.5 -11. ] | red_pixels=0 / 73 | found=False
+Step 13 (look) : Grid 2 | pose=[-2.5  -0.3  -7.85] | red_pixels=0 / 73 | found=False
+Step 14 (grid) : targeting Grid 1 (remaining belief=44.2%)
+Step 14 (look) : Grid 1 | pose=[-0.96 -1.23 -6.82] | red_pixels=0 / 73 | found=False
+Step 15 (look) : Grid 1 | pose=[ -0.5   -1.5  -12.57] | red_pixels=0 / 73 | found=False
+Step 16 (look) : Grid 1 | pose=[ -0.    -1.5  -12.57] | red_pixels=0 / 73 | found=False
+Step 17 (look) : Grid 1 | pose=[ -0.    -1.5  -13.35] | red_pixels=0 / 73 | found=False
+Step 18 (look) : Grid 1 | pose=[  0.5   -2.   -13.35] | red_pixels=0 / 73 | found=False
+Step 19 (look) : Grid 1 | pose=[  0.5   -2.   -12.57] | red_pixels=0 / 73 | found=False
+Step 20 (look) : Grid 1 | pose=[  1.    -2.   -12.57] | red_pixels=0 / 73 | found=False
+Step 21 (grid) : targeting Grid 3 (remaining belief=67.7%)
+Step 21 (look) : Grid 3 | pose=[  1.    -2.   -11.78] | red_pixels=34 / 73 | found=False
+Step 22 (look) : Grid 3 | pose=[  1.  -2. -11.] | red_pixels=0 / 73 | found=False
+Step 23 (look) : Grid 3 | pose=[  0.3   -0.34 -10.6 ] | red_pixels=0 / 73 | found=False
+Step 24 (look) : Grid 3 | pose=[  0.5   -0.   -11.78] | red_pixels=0 / 73 | found=False
+Step 25 (look) : Grid 3 | pose=[ -0.81   0.88 -16.3 ] | red_pixels=0 / 73 | found=False
+Step 26 (look) : Grid 3 | pose=[ -0.     2.   -11.78] | red_pixels=0 / 73 | found=False
+Step 27 (look) : Grid 3 | pose=[  0.5    2.5  -11.78] | red_pixels=0 / 73 | found=False
+Step 28 (look) : Grid None | pose=[  0.5    2.5  -12.57] | red_pixels=0 / 73 | found=False
+Step 29 (look) : Grid None | pose=[  1.     2.5  -12.57] | red_pixels=0 / 73 | found=False
+Visual search did not detect the phone within max steps.

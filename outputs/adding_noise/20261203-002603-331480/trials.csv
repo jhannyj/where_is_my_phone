@@ -1,0 +1,3 @@
+method,blur_mode,sigma,kernel_size,trial,seed,phone_x,phone_y,phone_yaw_deg,detected,success,time_to_grasp_s,viewpoints_visited,wall_time_s,return_code,timed_out,failure_reason,log_file
+visual,none,0.0,5,1,0,2.868480843660727,-0.2302132862361297,-165.2495313829699,False,False,,,8.041765375062823,1,False,fetch process exited with status 1,outputs/adding_noise/20261203-002603-331480/logs/0001_visual_none_s0_t001.log
+visual,both,1.0,5,1,0,2.868480843660727,-0.2302132862361297,-165.2495313829699,False,False,,,8.044224875047803,1,False,fetch process exited with status 1,outputs/adding_noise/20261203-002603-331480/logs/0003_visual_both_s1_t001.log

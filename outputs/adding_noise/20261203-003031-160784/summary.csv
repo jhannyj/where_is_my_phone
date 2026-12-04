@@ -1,0 +1,3 @@
+method,blur_mode,sigma,kernel_size,trials,detections,successes,success_rate,mean_time_to_grasp_s_successes,mean_wall_time_s
+audio_visual,none,0.0,5,2,2,1,0.5,91.40347311832608,10.122315479558893
+visual,none,0.0,5,6,0,0,0.0,,4.374903541950819

@@ -1,0 +1,69 @@
+WARNING:drake://Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/models/zed_camera.sdf:21: warning: Ignoring unsupported SDFormat element in link: sensor
+INFO:drake:Allocating contexts to support implicit context parallelism 11
+WARNING:drake://Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/models/zed_camera.sdf:21: warning: Ignoring unsupported SDFormat element in link: sensor
+NBV setup: 10415 visible surface cells, 2334 viewpoints
+Virtual ZED red-pixel threshold: 30 (configured range (20, 100))
+
+=== Phase 1: Audio-Visual Grid-First NBV Search ===
+Step  0 (grid) : targeting Grid 3 (audio prob=78.6%)
+Step  0 (audio): est=[3.67 0.26 1.02] | err=1.22 m
+Step  0 (look) : Grid 3 | pose=[-3.5  0.   0. ] | red_pixels=0 / 30 | found=False
+Step  1 (audio): est=[3.45 0.28 0.86] | err=0.97 m
+Step  1 (look) : Grid 3 | pose=[-1.7  0.   0. ] | red_pixels=0 / 30 | found=False
+Step  2 (audio): est=[ 4.74 -0.15  1.24] | err=2.27 m
+Step  2 (look) : Grid 3 | pose=[0.05 0.42 0.23] | red_pixels=0 / 30 | found=False
+Step  3 (audio): est=[ 4.8  -0.34  1.23] | err=2.34 m
+Step  3 (look) : Grid 3 | pose=[ 0.5  0.5 -0. ] | red_pixels=0 / 30 | found=False
+Traceback (most recent call last):
+  File "<frozen runpy>", line 198, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "/Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/wimp/audio_visual_fetch.py", line 642, in <module>
+    main()
+    ~~~~^^
+  File "/Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/wimp/audio_visual_fetch.py", line 322, in main
+    plan = step_toward(ps, planner, q_base, goal_pose, rng, step_dist=1.8)
+  File "/Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/wimp/audio_visual_fetch.py", line 145, in step_toward
+    return planner.plan(
+           ~~~~~~~~~~~~^
+        q_base, target, rng=rng, max_iterations=80, shortcut_iterations=10
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "/Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/wimp/planning/car_base_planner.py", line 104, in plan
+    res = rrt_connect(
+        q_start,
+    ...<4 lines>...
+        rng=rng,
+    )
+  File "/Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/wimp/planning/rrt_connect.py", line 121, in rrt_connect
+    status_b, i_b = _connect(tree_b, q_new, cs, step)
+                    ~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/wimp/planning/rrt_connect.py", line 92, in _connect
+    status, i = _extend(tree, q_target, cs, step)
+                ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/wimp/planning/rrt_connect.py", line 78, in _extend
+    i_near = tree.nearest(q_target, cs.distance)
+  File "/Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/wimp/planning/rrt_connect.py", line 56, in nearest
+    return int(np.argmin([distance(n, q) for n in self.nodes]))
+                          ~~~~~~~~^^^^^^
+  File "/Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/wimp/planning/car_base_planner.py", line 55, in distance
+    return reeds_shepp.distance(a, b, r=self.turning_radius)
+           ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/wimp/planning/reeds_shepp.py", line 98, in distance
+    return float(sum(abs(l) for _, l in shortest_path(a, b, r)))
+                                        ~~~~~~~~~~~~~^^^^^^^^^
+  File "/Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/wimp/planning/reeds_shepp.py", line 84, in shortest_path
+    segs = fn(xx, yy, pp)
+  File "/Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/wimp/planning/reeds_shepp.py", line 53, in _lrl
+    u = float(np.arccos(np.clip(1.0 - (u1 * u1) / 8.0, -1.0, 1.0)))
+                        ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/.venv/lib/python3.13/site-packages/numpy/_core/fromnumeric.py", line 2334, in clip
+    return _wrapfunc(a, 'clip', a_min, a_max, out=out, **kwargs)
+  File "/Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/.venv/lib/python3.13/site-packages/numpy/_core/fromnumeric.py", line 51, in _wrapfunc
+    return _wrapit(obj, method, *args, **kwds)
+  File "/Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/.venv/lib/python3.13/site-packages/numpy/_core/fromnumeric.py", line 38, in _wrapit
+    def _wrapit(obj, method, *args, **kwds):
+    
+KeyboardInterrupt
+Step  4 (grid) : targeting Grid 1 (audio prob=96.6%)
+Step  4 (audio): est=[ 4.34 -0.47  0.68] | err=1.80 m

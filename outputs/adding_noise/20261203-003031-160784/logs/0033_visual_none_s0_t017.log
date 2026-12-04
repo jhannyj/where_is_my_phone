@@ -1,0 +1,10 @@
+[*** LOG ERROR #0001 ***] [2026-12-03 00:34:08] [console] Traceback (most recent call last):
+
+  File "/Users/cheniseharper/.local/share/uv/python/cpython-3.13-macos-aarch64-none/lib/python3.13/logging/__init__.py", line 1772, in isEnabledFor
+    def isEnabledFor(self, level):
+    
+
+KeyboardInterrupt
+
+INFO:drake:Allocating contexts to support implicit context parallelism 11
+WARNING:drake://Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/models/zed_camera.sdf:21: warning: Ignoring unsupported SDFormat element in link: sensor

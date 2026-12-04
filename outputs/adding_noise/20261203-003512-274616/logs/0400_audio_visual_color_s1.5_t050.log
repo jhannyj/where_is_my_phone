@@ -1,0 +1,29 @@
+WARNING:drake://Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/models/zed_camera.sdf:21: warning: Ignoring unsupported SDFormat element in link: sensor
+INFO:drake:Allocating contexts to support implicit context parallelism 11
+WARNING:drake://Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/models/zed_camera.sdf:21: warning: Ignoring unsupported SDFormat element in link: sensor
+NBV setup: 10415 visible surface cells, 2334 viewpoints
+Virtual ZED red-pixel threshold: 23 (configured range (20, 100))
+
+=== Phase 1: Audio-Visual Grid-First NBV Search ===
+Step  0 (grid) : targeting Grid 1 (audio prob=88.3%)
+Step  0 (audio): est=[ 2.9  -0.48  0.9 ] | err=0.75 m
+Step  0 (look) : Grid 1 | pose=[-1.7  0.   0. ] | red_pixels=0 / 23 | found=False
+Step  1 (audio): est=[ 4.12 -0.28  0.72] | err=1.46 m
+Step  1 (look) : Grid 1 | pose=[0.1 0.  0. ] | red_pixels=0 / 23 | found=False
+Step  2 (audio): est=[ 3.72 -0.08  0.08] | err=1.07 m
+Step  2 (look) : Grid 1 | pose=[0. 0. 0.] | red_pixels=0 / 23 | found=False
+Step  3 (audio): est=[ 4.6  -0.59  0.28] | err=1.99 m
+Step  3 (look) : Grid 1 | pose=[0.5 0.  0. ] | red_pixels=0 / 23 | found=False
+Step  4 (audio): est=[ 4.4  -1.15  0.01] | err=2.13 m
+Step  4 (look) : Grid 1 | pose=[ 0.5  -0.   -7.07] | red_pixels=0 / 23 | found=False
+Step  5 (audio): est=[ 4.74 -0.59  0.32] | err=2.13 m
+Step  6 (audio): est=[ 4.8  -0.17  0.44] | err=2.09 m
+Step  7 (audio): est=[4.71 0.02 0.31] | err=1.98 m
+Step  8 (audio): est=[4.44 0.21 0.01] | err=1.77 m
+Step  9 (grid) : targeting Grid 3 (audio prob=97.1%)
+Step  9 (audio): est=[4.39 0.27 0.  ] | err=1.73 m
+Step  9 (look) : Grid 3 | pose=[ 0.5 -0.  -5.5] | red_pixels=0 / 23 | found=False
+Step 10 (audio): est=[ 3.23 -0.05  0.33] | err=0.53 m
+Step 10 (look) : Grid 3 | pose=[ 0.  -0.5 -5.5] | red_pixels=0 / 23 | found=False
+Step 11 (audio): est=[3.6  0.03 0.27] | err=0.89 m
+Step 11 (look) : Grid 3 | pose=[ 0.5 -0.5 -0. ] | red_pixels=0 / 23 | found=False

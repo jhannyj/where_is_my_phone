@@ -1,0 +1,21 @@
+WARNING:drake://Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/models/zed_camera.sdf:21: warning: Ignoring unsupported SDFormat element in link: sensor
+INFO:drake:Allocating contexts to support implicit context parallelism 11
+WARNING:drake://Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/models/zed_camera.sdf:21: warning: Ignoring unsupported SDFormat element in link: sensor
+NBV setup: 10415 visible surface cells, 2334 viewpoints
+Virtual ZED red-pixel threshold: 88 (configured range (20, 100))
+
+=== Phase 1: Audio-Visual Grid-First NBV Search ===
+Step  0 (grid) : targeting Grid 3 (audio prob=84.0%)
+Step  0 (audio): est=[3.72 0.31 1.07] | err=1.18 m
+Step  0 (look) : Grid 3 | pose=[-3.5  0.   0. ] | red_pixels=0 / 88 | found=False
+Step  1 (audio): est=[ 1.39 -0.61  0.44] | err=1.53 m
+Step  1 (look) : Grid 3 | pose=[-1.72  0.3   0.17] | red_pixels=0 / 88 | found=False
+Step  2 (audio): est=[ 1.29 -0.38  0.2 ] | err=1.60 m
+Step  2 (look) : Grid 3 | pose=[-1.   0.5  0. ] | red_pixels=0 / 88 | found=False
+Step  3 (audio): est=[3.46 0.21 0.07] | err=0.83 m
+Step  3 (look) : Grid 3 | pose=[-0.5  0.5  0. ] | red_pixels=0 / 88 | found=False
+Step  4 (audio): est=[ 4.13 -0.36  0.14] | err=1.30 m
+Step  4 (look) : Grid 3 | pose=[-0.   0.5  0. ] | red_pixels=0 / 88 | found=False
+Step  5 (grid) : targeting Grid 1 (audio prob=98.8%)
+Step  5 (audio): est=[ 4.51 -0.56  0.3 ] | err=1.68 m
+Step  5 (look) : Grid 1 | pose=[0.5 0.5 0. ] | red_pixels=0 / 88 | found=False

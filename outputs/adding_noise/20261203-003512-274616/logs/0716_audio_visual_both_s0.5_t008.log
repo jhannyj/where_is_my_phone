@@ -1,0 +1,69 @@
+WARNING:drake://Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/models/zed_camera.sdf:21: warning: Ignoring unsupported SDFormat element in link: sensor
+INFO:drake:Allocating contexts to support implicit context parallelism 11
+WARNING:drake://Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/models/zed_camera.sdf:21: warning: Ignoring unsupported SDFormat element in link: sensor
+NBV setup: 10415 visible surface cells, 2334 viewpoints
+Virtual ZED red-pixel threshold: 96 (configured range (20, 100))
+
+=== Phase 1: Audio-Visual Grid-First NBV Search ===
+Step  0 (grid) : targeting Grid 3 (audio prob=75.5%)
+Step  0 (audio): est=[3.11 0.39 0.21] | err=0.35 m
+Step  0 (look) : Grid 3 | pose=[-1.7  0.   0. ] | red_pixels=0 / 96 | found=False
+Step  1 (audio): est=[3.35 0.73 0.04] | err=0.72 m
+Step  1 (look) : Grid 3 | pose=[-1.5  0.   0. ] | red_pixels=0 / 96 | found=False
+Step  2 (audio): est=[3.76 0.83 0.02] | err=1.09 m
+Step  2 (look) : Grid 3 | pose=[0.3 0.  0. ] | red_pixels=0 / 96 | found=False
+Step  3 (audio): est=[4.13 0.7  0.  ] | err=1.38 m
+Step  3 (look) : Grid 3 | pose=[0. 0. 0.] | red_pixels=0 / 96 | found=False
+Step  4 (audio): est=[3.81 0.92 0.  ] | err=1.17 m
+Step  4 (look) : Grid 3 | pose=[ 0.   -0.    0.79] | red_pixels=0 / 96 | found=False
+Step  5 (audio): est=[3.98 0.96 0.  ] | err=1.33 m
+Step  5 (look) : Grid 3 | pose=[0.5  0.5  0.79] | red_pixels=0 / 96 | found=False
+Step  6 (audio): est=[4.17 0.83 0.  ] | err=1.45 m
+Step  6 (look) : Grid 3 | pose=[ 0.5  0.5 -0. ] | red_pixels=0 / 96 | found=False
+Step  7 (audio): est=[4.22 0.85 0.  ] | err=1.50 m
+Step  7 (look) : Grid 3 | pose=[ 0.   0.5 -0. ] | red_pixels=0 / 96 | found=False
+Step  8 (audio): est=[4.57 0.81 0.  ] | err=1.81 m
+Step  8 (look) : Grid 3 | pose=[0.98 2.01 1.  ] | red_pixels=0 / 96 | found=False
+Step  9 (audio): est=[4.49 0.71 0.  ] | err=1.72 m
+Step  9 (look) : Grid 3 | pose=[1.5  2.   6.28] | red_pixels=0 / 96 | found=False
+Step 10 (audio): est=[3.1  0.53 0.39] | err=0.28 m
+Step 10 (look) : Grid 3 | pose=[1.5 2.  5.5] | red_pixels=70 / 96 | found=False
+Step 11 (audio): est=[3.11 0.52 0.39] | err=0.29 m
+Step 11 (look) : Grid 3 | pose=[2.  1.5 5.5] | red_pixels=215 / 96 | found=True
+Red-pixel threshold reached; stopping NBV and using detection-view depth.
+
+=== Phase 2: RGB-D-directed wrist-camera inspection ===
+[P2] Search-view RGB-D: 215 red depth points; approach location=[2.855 0.414 0.467]
+[P2] Fresh audio at mic pose=[3.2   1.214 0.875]; unconstrained posterior MAP=[3.05 0.55 0.45] (mass=0.459); ranking views near depth estimate
+[P2] Trying nearby audio-ranked view 1/3: [2.95 0.45 0.45] (posterior coverage=1.000)
+[P2] Trying nearby audio-ranked view 2/3: [2.85 0.45 0.45] (posterior coverage=1.000)
+[P2] Trying nearby audio-ranked view 3/3: [2.95 0.35 0.45] (posterior coverage=1.000)
+[P2] No audio-ranked nearby view was reachable; trying the original depth target.
+[P2] Selected local view=[2.855 0.414 0.467] (posterior coverage=0.000)
+[P2] RGB-D-directed inspection target=[2.855 0.414 0.467] base=[ 2.855  1.064 -1.571]
+WARNING:drake://Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/models/zed_camera.sdf:21: warning: Ignoring unsupported SDFormat element in link: sensor
+[P2] Wrist RGB-D: 1974 red depth points; estimated phone pose=[2.861 0.398 0.458]
+[P2] Generated 6 PCA top-down grasps in 0.000 s
+INFO:drake:Allocating contexts to support implicit context parallelism 11
+[P2] 6 collision-free grasps (0.11 s)
+[P2] Running choose_base...
+  [choose_base] eval 1/15 at [ 2.86  1.2  -1.57]
+  [P2] reachable # 1 trying [ 2.86  1.2  -1.57] (dist=0.13 m)...
+    -> OK (0.00 s)
+[P2] choose_base finished in 0.01 s | stats={'free_candidates': 43, 'evaluated': 1}
+[P2] Parking pose [ 2.861  1.198 -1.571] | Direct Reeds-Shepp: 4 pts, length 0.13 m | duration 0.4 s
+[P2] Planning arm path (stow -> pregrasp)...
+[P2] Arm path planned in 0.00 s
+[P2] Solving lift via diff_ik_line...
+[P2] Lift solved in 0.01 s | Phase 2 total: 0.65 s
+INFO:drake:Meshcat listening for connections at http://localhost:7000
+WARNING:drake://Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/models/zed_camera.sdf:21: warning: Ignoring unsupported SDFormat element in link: sensor
+Planning total 2.0 s; motion lasts 86.5 s
+Meshcat: http://localhost:7000
+Simulated 86.5 s in 8.4 s wall time
+phone pos @ t=0.0s : [2.863 0.397 0.458] quat: [0.648 0.    0.    0.762]
+phone pos @ t=0.5s : [2.863 0.397 0.457] quat: [ 0.648  0.    -0.     0.762]
+phone pos @ T_drive: [2.863 0.397 0.457] quat: [ 0.714  0.    -0.     0.701]
+phone z 0.459 -> 0.604 (lift 14.5 cm) | phone-to-pads 1.4 cm
+SUCCESS (lifted >= 10 cm: True, in hand: True)
+TRIAL_METRICS {"success": true, "time_to_grasp_s": 80.96505381802541, "viewpoints_visited": 12, "phone_detected": true}

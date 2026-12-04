@@ -1,0 +1,62 @@
+WARNING:drake://Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/models/zed_camera.sdf:21: warning: Ignoring unsupported SDFormat element in link: sensor
+INFO:drake:Allocating contexts to support implicit context parallelism 11
+WARNING:drake://Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/models/zed_camera.sdf:21: warning: Ignoring unsupported SDFormat element in link: sensor
+NBV setup: 10415 visible surface cells, 2334 viewpoints
+Virtual ZED red-pixel threshold: 85 (configured range (20, 100))
+
+=== Phase 1: Audio-Visual Grid-First NBV Search ===
+Step  0 (grid) : targeting Grid 0 (audio prob=98.0%)
+Step  0 (audio): est=[-1.28 -0.82  0.  ] | err=3.94 m
+Step  0 (look) : Grid 0 | pose=[-3.5  0.   0. ] | red_pixels=0 / 85 | found=False
+Step  1 (audio): est=[-1.42 -0.46  0.  ] | err=4.04 m
+Step  1 (look) : Grid 0 | pose=[-3.5  -0.   -0.79] | red_pixels=0 / 85 | found=False
+Step  2 (audio): est=[-0.42 -0.06  0.24] | err=3.03 m
+Step  2 (look) : Grid 0 | pose=[-3.    0.   -6.28] | red_pixels=0 / 85 | found=False
+Step  3 (audio): est=[-0.32  0.16  0.  ] | err=2.98 m
+Step  3 (look) : Grid 0 | pose=[-2.5   0.   -6.28] | red_pixels=0 / 85 | found=False
+Step  4 (grid) : targeting Grid 1 (audio prob=72.5%)
+Step  4 (audio): est=[ 2.57 -0.19  0.03] | err=0.43 m
+Step  4 (look) : Grid 1 | pose=[-2.    0.   -6.28] | red_pixels=0 / 85 | found=False
+Step  5 (audio): est=[4.76 0.12 1.24] | err=2.33 m
+Step  5 (look) : Grid 1 | pose=[-0.24 -0.39 -6.5 ] | red_pixels=0 / 85 | found=False
+Step  6 (audio): est=[ 4.8  -0.02  1.25] | err=2.36 m
+Step  6 (look) : Grid 1 | pose=[ 0.7  -1.92 -7.3 ] | red_pixels=0 / 85 | found=False
+Step  7 (audio): est=[4.38 0.01 1.09] | err=1.92 m
+Step  7 (look) : Grid 1 | pose=[ 2.  -1.5 -5.5] | red_pixels=289 / 85 | found=True
+Red-pixel threshold reached; stopping NBV and using detection-view depth.
+
+=== Phase 2: RGB-D-directed wrist-camera inspection ===
+[P2] Search-view RGB-D: 289 red depth points; approach location=[ 2.578 -0.277  0.468]
+[P2] Fresh audio at mic pose=[ 2.232 -1.077  0.875]; unconstrained posterior MAP=[ 2.65 -0.05  0.45] (mass=0.108); ranking views near depth estimate
+[P2] Trying nearby audio-ranked view 1/3: [ 2.65 -0.15  0.45] (posterior coverage=0.996)
+[P2] Trying nearby audio-ranked view 2/3: [ 2.55 -0.15  0.45] (posterior coverage=0.876)
+[P2] Trying nearby audio-ranked view 3/3: [ 2.65 -0.25  0.45] (posterior coverage=0.791)
+[P2] No audio-ranked nearby view was reachable; trying the original depth target.
+[P2] Selected local view=[ 2.578 -0.277  0.468] (posterior coverage=0.000)
+[P2] RGB-D-directed inspection target=[ 2.578 -0.277  0.468] base=[ 2.578 -0.927  0.   ]
+WARNING:drake://Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/models/zed_camera.sdf:21: warning: Ignoring unsupported SDFormat element in link: sensor
+[P2] Wrist RGB-D: 2022 red depth points; estimated phone pose=[ 2.592 -0.262  0.459]
+[P2] Generated 6 PCA top-down grasps in 0.000 s
+INFO:drake:Allocating contexts to support implicit context parallelism 11
+[P2] 6 collision-free grasps (0.11 s)
+[P2] Running choose_base...
+  [choose_base] eval 1/6 at [ 2.59 -1.06  1.57]
+  [P2] reachable # 1 trying [ 2.59 -1.06  1.57] (dist=0.14 m)...
+    -> FAIL (0.06 s)
+  [choose_base] eval 2/6 at [ 2.59 -1.06  0.  ]
+  [P2] reachable # 2 trying [ 2.59 -1.06  0.  ] (dist=0.14 m)...
+    -> FAIL (0.04 s)
+  [choose_base] eval 3/6 at [ 2.59 -1.06  3.14]
+  [P2] reachable # 3 trying [ 2.59 -1.06  3.14] (dist=0.14 m)...
+    -> FAIL (0.05 s)
+  [choose_base] eval 4/6 at [ 3.33  0.04 -4.32]
+  [P2] reachable # 4 trying [ 3.33  0.04 -4.32] (dist=1.23 m)...
+    -> FAIL (0.05 s)
+  [choose_base] eval 5/6 at [ 3.33  0.04 -2.75]
+  [P2] reachable # 5 trying [ 3.33  0.04 -2.75] (dist=1.23 m)...
+    -> FAIL (0.05 s)
+  [choose_base] eval 6/6 at [ 3.33  0.04 -1.18]
+  [P2] reachable # 6 trying [ 3.33  0.04 -1.18] (dist=1.23 m)...
+    -> FAIL (0.05 s)
+[P2] choose_base finished in 0.38 s | stats={'free_candidates': 6, 'evaluated': 6}
+No reachable parking pose found ({'free_candidates': 6, 'evaluated': 6})

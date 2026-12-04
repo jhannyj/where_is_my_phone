@@ -1,0 +1,33 @@
+WARNING:drake://Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/models/zed_camera.sdf:21: warning: Ignoring unsupported SDFormat element in link: sensor
+INFO:drake:Allocating contexts to support implicit context parallelism 11
+WARNING:drake://Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/models/zed_camera.sdf:21: warning: Ignoring unsupported SDFormat element in link: sensor
+NBV setup: 10415 visible surface cells, 2334 viewpoints
+Virtual ZED red-pixel threshold: 40 (configured range (20, 100))
+
+=== Phase 1: Audio-Visual Grid-First NBV Search ===
+Step  0 (grid) : targeting Grid 0 (audio prob=92.9%)
+Step  0 (audio): est=[-1.04 -4.62  0.  ] | err=5.83 m
+Step  0 (look) : Grid 0 | pose=[-2.83 -1.67 -1.19] | red_pixels=0 / 40 | found=False
+Step  1 (audio): est=[ 3.29 -3.1   0.  ] | err=2.93 m
+Step  1 (look) : Grid 0 | pose=[-2.5  -2.   -7.07] | red_pixels=0 / 40 | found=False
+Step  2 (grid) : targeting Grid 1 (audio prob=99.6%)
+Step  2 (audio): est=[ 3.15 -1.56  0.01] | err=1.43 m
+Step  2 (look) : Grid 1 | pose=[-0.7  -2.   -6.28] | red_pixels=0 / 40 | found=False
+Step  3 (audio): est=[ 0.7  -1.29  0.  ] | err=2.39 m
+Step  3 (look) : Grid 1 | pose=[-1.   -2.   -6.28] | red_pixels=0 / 40 | found=False
+Step  4 (audio): est=[ 1.76 -0.59  0.  ] | err=1.18 m
+Step  4 (look) : Grid 1 | pose=[-0.5  -2.   -6.28] | red_pixels=0 / 40 | found=False
+Step  5 (audio): est=[3.86 0.23 0.31] | err=1.18 m
+Step  5 (look) : Grid 1 | pose=[-0.   -2.   -6.28] | red_pixels=0 / 40 | found=False
+Step  6 (audio): est=[4.37 0.41 0.26] | err=1.72 m
+Step  6 (look) : Grid 1 | pose=[ 0.5  -2.   -6.28] | red_pixels=0 / 40 | found=False
+Step  7 (audio): est=[3.67 0.63 0.1 ] | err=1.30 m
+Step  7 (look) : Grid 1 | pose=[ 0.5 -2.  -5.5] | red_pixels=0 / 40 | found=False
+Step  8 (audio): est=[3.88 0.95 0.14] | err=1.65 m
+Step  8 (look) : Grid 1 | pose=[-0.  -2.5 -5.5] | red_pixels=0 / 40 | found=False
+Step  9 (audio): est=[3.85 0.9  0.19] | err=1.58 m
+Step  9 (look) : Grid 1 | pose=[ 1.  -2.  -5.5] | red_pixels=43 / 40 | found=True
+Red-pixel threshold reached; stopping NBV and using detection-view depth.
+
+=== Phase 2: RGB-D-directed wrist-camera inspection ===
+[P2] Search-view RGB-D: 43 red depth points; approach location=[ 2.772 -0.268  0.469]

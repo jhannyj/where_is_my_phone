@@ -1,0 +1,29 @@
+WARNING:drake://Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/models/zed_camera.sdf:21: warning: Ignoring unsupported SDFormat element in link: sensor
+INFO:drake:Allocating contexts to support implicit context parallelism 11
+WARNING:drake://Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/models/zed_camera.sdf:21: warning: Ignoring unsupported SDFormat element in link: sensor
+NBV setup: 10415 visible surface cells, 2334 viewpoints
+Virtual ZED red-pixel threshold: 60 (configured range (20, 100))
+
+=== Phase 1: Audio-Visual Grid-First NBV Search ===
+Step  0 (grid) : targeting Grid 3 (audio prob=78.0%)
+Step  0 (audio): est=[3.12 0.36 0.77] | err=0.85 m
+Step  0 (look) : Grid 3 | pose=[-1.7  0.   0. ] | red_pixels=0 / 60 | found=False
+Step  1 (audio): est=[3.36 0.74 0.08] | err=1.27 m
+Step  1 (look) : Grid 3 | pose=[-1.5  0.   0. ] | red_pixels=0 / 60 | found=False
+Step  2 (audio): est=[4.13 0.21 0.28] | err=1.30 m
+Step  2 (look) : Grid 3 | pose=[0.3 0.  0. ] | red_pixels=0 / 60 | found=False
+Step  3 (audio): est=[4.35 0.09 0.09] | err=1.49 m
+Step  3 (look) : Grid 3 | pose=[0. 0. 0.] | red_pixels=0 / 60 | found=False
+Step  4 (audio): est=[ 4.28 -0.11  0.01] | err=1.39 m
+Step  4 (look) : Grid 3 | pose=[0.68 1.66 1.18] | red_pixels=0 / 60 | found=False
+Step  5 (audio): est=[ 3.76 -0.15  0.  ] | err=0.92 m
+Step  5 (look) : Grid 3 | pose=[0.5 1.5 0. ] | red_pixels=0 / 60 | found=False
+Step  6 (audio): est=[ 3.2  -0.17  0.  ] | err=0.56 m
+Step  6 (look) : Grid 3 | pose=[1.  1.5 0. ] | red_pixels=0 / 60 | found=False
+Step  7 (audio): est=[ 3.16 -0.2   0.03] | err=0.51 m
+Step  7 (look) : Grid 3 | pose=[0.5 1.5 5.5] | red_pixels=0 / 60 | found=False
+Step  8 (grid) : targeting Grid 1 (audio prob=97.3%)
+Step  8 (audio): est=[ 3.38 -0.26  0.  ] | err=0.61 m
+Step  8 (look) : Grid 1 | pose=[0.02 1.37 3.41] | red_pixels=0 / 60 | found=False
+Step  9 (audio): est=[ 3.38 -0.26  0.  ] | err=0.61 m
+Step  9 (look) : Grid 1 | pose=[0.5 1.  5.5] | red_pixels=0 / 60 | found=False

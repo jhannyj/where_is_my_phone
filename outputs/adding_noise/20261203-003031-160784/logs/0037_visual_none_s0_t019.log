@@ -1,0 +1,10 @@
+Traceback (most recent call last):
+  File "<frozen runpy>", line 198, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "/Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/wimp/visual_fetch.py", line 19, in <module>
+    from pydrake.all import (
+    ...<8 lines>...
+    )
+  File "/Users/cheniseharper/Library/CloudStorage/OneDrive-MassachusettsInstituteofTechnology/RM/where_is_my_phone/.venv/lib/python3.13/site-packages/pydrake/__init__.py", line 147, in <module>
+    from . import common
+KeyboardInterrupt
