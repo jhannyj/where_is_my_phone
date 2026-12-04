@@ -7,12 +7,7 @@ an IK solve. It needs only a model of the environment, so the same check
 works later against the voxel map.
 """
 
-import os
-
-import numpy as np
 from pydrake.all import (
-    LoadModelDirectives,
-    ProcessModelDirectives,
     RigidTransform,
     RobotDiagramBuilder,
     SceneGraphCollisionChecker,
@@ -25,12 +20,10 @@ WSG_URL = "package://drake_models/wsg_50_description/sdf/schunk_wsg_50_with_tip.
 
 
 class GripperChecker:
-    def __init__(self, phone_pose: RigidTransform = None):
+    def __init__(self, phone_pose: RigidTransform = None, layout=None):
         builder = RobotDiagramBuilder(time_step=0.0)
         parser = builder.parser()
-        scene.add_packages(parser)
-        room = os.path.join(scene.REPO_ROOT, "living_room_scene", "living_room_scene.dmd.yaml")
-        ProcessModelDirectives(LoadModelDirectives(room), builder.plant(), parser)
+        scene.load_room(parser, layout=layout)
         plant = builder.plant()
         (wsg,) = parser.AddModels(url=WSG_URL)
         if phone_pose is not None:

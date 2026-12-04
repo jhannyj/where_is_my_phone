@@ -61,8 +61,9 @@ viewpoint occlusion, D-023). Smoke is distance-based haze on both cameras
 
 Status 2026-12-04: `wimp.adding_noise.run_trials` runs paired 50-trial
 comparisons over the smoke levels 0 / 0.3 / 0.6 / 0.9 (`--experiment blur`
-for the E-9 blur proxies), with the D-032 protocol (60-look budget, turn to
-the view's heading before a look, paired random starts) and full logging:
+for the E-9 blur proxies), with seeded rooms and reachable phone placements
+(D-027), the D-032 protocol (60-look budget, turn to the view's heading
+before a look, paired random starts) and full logging:
 D-025 explored metrics, D-026 collision-checked success, one row per run
 plus a raw per-look log (see "Running a batch" below). A 24-run pilot
 exists; no full results yet. D-019 to D-022 were recorded after the fact
@@ -81,6 +82,9 @@ and need their authors to confirm.
 
 - `living_room_scene/` — room + furniture SDFs and `living_room_scene.dmd.yaml`
   (package name `living_room`; x, y in [-5, 5] m, floor at z = 0).
+  `wimp/layout.py` places the furniture for each seed, `wimp/scene.py`
+  loads the matching environment in every Drake diagram, and
+  `wimp/phone_placement.py` checks support and known-pose reachability.
 - `models/` — package `custom_models`: the robot (`mobile_base.sdf`,
   `mobile_manipulator.dmd.yaml` = base + iiwa 14 + WSG gripper + ZED camera,
   `zed_camera.sdf`) and `nav_scene.dmd.yaml` (living room + robot).
@@ -119,7 +123,9 @@ and need their authors to confirm.
   Replays and outputs go to `outputs/` (gitignored).
 - **Running a batch:** `./docker_run.sh python -m wimp.adding_noise.run_trials
   --trials 3 --workers 4` (default 50 trials x 4 smoke levels x 2 methods,
-  60 looks, paired random starts; trial runs never open Meshcat). Output:
+  60 looks, paired random rooms/starts; trial runs never open Meshcat).
+  `--layout reference` replays the original room with coffee-table poses.
+  Output:
   one folder `outputs/trials/<date-time>/` with `manifest.json`,
   `trials.csv` (one row per run: every TRIAL_METRICS key + `search_*` +
   `motion_*`), `summary.csv`, `failures.csv`, `logs/`,

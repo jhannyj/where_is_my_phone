@@ -12,6 +12,7 @@ from typing import Optional
 import numpy as np
 from pydrake.all import (
     LoadModelDirectives,
+    LoadModelDirectivesFromString,
     Meshcat,
     MeshcatParams,
     Parser,
@@ -20,8 +21,11 @@ from pydrake.all import (
     RollPitchYaw,
 )
 
+from wimp.layout import REFERENCE_START, ROOM_HALF_EXTENT, RoomLayout
+
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCENE_FILE = os.path.join(REPO_ROOT, "models", "nav_scene.dmd.yaml")
+ROOM_FILE = os.path.join(REPO_ROOT, "living_room_scene", "living_room_scene.dmd.yaml")
 
 BASE_INSTANCE = "mobile_base"
 ARM_INSTANCE = "iiwa"
@@ -34,13 +38,9 @@ BASE_JOINTS = ("x_joint", "y_joint", "yaw_joint")
 
 # Default start pose of the base (x, y, yaw) and the folded arm posture used
 # while driving (D-004).
-DEFAULT_BASE_START = (-3.5, 0.0, 0.0)
+DEFAULT_BASE_START = REFERENCE_START
 ARM_STOW = (0.0, -0.3, 0.0, -2.0, 0.0, 1.0, 0.0)
 GRIPPER_OPEN = 0.05  # m, each WSG finger joint (fully open is ~0.055)
-
-# Room interior is x, y in [-5, 5]; planners sample inside the walls.
-ROOM_HALF_EXTENT = 5.0
-
 
 def add_packages(parser: Parser) -> None:
     pm = parser.package_map()
@@ -48,14 +48,46 @@ def add_packages(parser: Parser) -> None:
     pm.Add("custom_models", os.path.join(REPO_ROOT, "models"))
 
 
+def _layout_directives(layout: RoomLayout, with_robot: bool):
+    lines = ["directives:"]
+    for model in ("room", "phone"):
+        lines += [f"- add_model: {{name: {model}, file: package://living_room/{model}.sdf}}"]
+    lines += ["- add_weld: {parent: world, child: 'room::base_link'}"]
+    for item in layout.furniture:
+        lines += [
+            f"- add_model: {{name: {item.name}, file: package://living_room/{item.model}.sdf}}",
+            "- add_weld:",
+            "    parent: world",
+            f"    child: {item.name}::base_link",
+            "    X_PC:",
+            f"      translation: [{item.x}, {item.y}, 0]",
+            f"      rotation: !Rpy {{deg: [0, 0, {item.yaw_deg}]}}",
+        ]
+    if with_robot:
+        lines += ["- add_directives: {file: package://custom_models/mobile_manipulator.dmd.yaml}"]
+    return LoadModelDirectivesFromString("\n".join(lines))
+
+
+def load_room(parser: Parser, layout: RoomLayout | None = None):
+    """Add the environment and the floating phone, for room-only diagrams."""
+    add_packages(parser)
+    directives = (LoadModelDirectives(ROOM_FILE) if layout is None
+                  else _layout_directives(layout, with_robot=False))
+    return ProcessModelDirectives(directives, parser.plant(), parser)
+
+
 def load_scene(parser: Parser, scene_file: str = SCENE_FILE, base_start=DEFAULT_BASE_START,
-               phone_pose: Optional[RigidTransform] = None):
+               phone_pose: Optional[RigidTransform] = None, layout: RoomLayout | None = None):
     """Add all scene models to parser's plant and set the robot's default
     configuration (and optionally override the phone's pose). The plant is
     NOT finalized."""
     add_packages(parser)
     plant = parser.plant()
-    models = ProcessModelDirectives(LoadModelDirectives(scene_file), plant, parser)
+    if layout is not None and scene_file != SCENE_FILE:
+        raise ValueError("give a randomized layout or a scene file")
+    directives = (LoadModelDirectives(scene_file) if layout is None
+                  else _layout_directives(layout, with_robot=True))
+    models = ProcessModelDirectives(directives, plant, parser)
 
     base = plant.GetModelInstanceByName(BASE_INSTANCE)
     for name, value in zip(BASE_JOINTS, base_start):

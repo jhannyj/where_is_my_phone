@@ -2,7 +2,7 @@
 
 Default: the proposal's smoke levels 0 / 0.3 / 0.6 / 0.9 (D-029 haze) x both
 methods x 50 seeds, 60-look search budget (D-032.1), paired random start
-poses (D-032.4). The E-9 blur proxies are a side experiment (--experiment
+poses (D-032.4), and one randomized room per seed (D-027). The E-9 blur proxies are a side experiment (--experiment
 blur). Run inside the Drake environment:
     python -m wimp.adding_noise.run_trials
     python -m wimp.adding_noise.run_trials --smoke-levels 0 0.9 --trials 10
@@ -10,10 +10,10 @@ blur). Run inside the Drake environment:
     python -m wimp.adding_noise.run_trials --experiment blur --modes color --sigmas 1.0
 
 Pairing: trial i uses seed = --seed + i - 1 for every method and condition.
-The seed fixes the phone pose (on the coffee table, drawn here), the robot's
+The seed fixes the layout, the phone pose on a reachable surface, the robot's
 start pose (drawn by the fetch script from the seed, --random-start) and the
 detector's red-pixel threshold (drawn from the seed), so the two methods and
-all smoke levels see the same start, phone and threshold for a seed. The
+all smoke levels see the same room, start, phone and threshold for a seed. The
 runner checks this afterwards from the logged values (manifest
 "pairing_ok").
 
@@ -54,6 +54,7 @@ import numpy as np
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
 from wimp.adding_noise.smoke import SMOKE_LEVELS
+from wimp.layout import LayoutConfig, add_layout_args, parse_layout_config, random_layout, reference_record
 from wimp.trial_log import (
     BASE_MOTION_KEYS,
     BASE_MOTION_PHASES,
@@ -98,6 +99,10 @@ METRIC_COLUMNS = tuple(k for k in METRIC_KEYS if k not in RUNNER_COLUMNS)
 SEARCH_COLUMNS = tuple(f"search_{k}" for k in SEARCH_STATS_KEYS)
 MOTION_COLUMNS = tuple(f"motion_{p}_{k}" for p in BASE_MOTION_PHASES for k in BASE_MOTION_KEYS)
 TRIAL_COLUMNS = RUNNER_COLUMNS + METRIC_COLUMNS + SEARCH_COLUMNS + MOTION_COLUMNS
+PAIRING_NUMERIC_FIELDS = ("start_x", "start_y", "start_yaw_deg", "phone_x", "phone_y",
+                          "phone_z", "phone_yaw_deg", "threshold_px")
+PAIRING_TEXT_FIELDS = ("layout_id", "phone_surface", "phone_support")
+PAIRING_FIELDS = PAIRING_NUMERIC_FIELDS + PAIRING_TEXT_FIELDS
 
 
 @dataclass(frozen=True)
@@ -119,6 +124,9 @@ class RunOptions:
     arrays: bool = True            # write the .npz next to the raw log
     camera_dir: Path | None = None  # --camera-dir (filmstrips)
     run_id: str = ""
+    layout: str = "reference"
+    surface: str | None = None
+    layout_config: LayoutConfig | None = None
 
 
 def build_smoke_conditions(
@@ -206,7 +214,6 @@ def build_command(method, condition, seed, phone, steps, options: RunOptions,
         sys.executable, "-m", METHOD_MODULES[method],
         "--steps", str(steps),
         "--seed", str(seed),
-        "--phone", *(f"{value:.8f}" for value in phone),
         "--blur-mode", condition.mode,
         "--blur-sigma", str(condition.sigma),
         "--blur-kernel-size", str(condition.kernel_size),
@@ -215,6 +222,17 @@ def build_command(method, condition, seed, phone, steps, options: RunOptions,
         "--no-meshcat",
         "--trial-log", str(raw_log),
     ]
+    if phone is not None:
+        command += ["--phone", *(f"{value:.8f}" for value in phone)]
+    if options.layout != "reference":
+        command += ["--layout", options.layout]
+    if options.layout_config is not None:
+        command += ["--furniture-count", str(options.layout_config.furniture_count),
+                    "--aisle-width", str(options.layout_config.aisle_width)]
+    if options.surface is not None:
+        command += ["--surface", options.surface]
+        if options.layout == "reference":
+            command.append("--random-phone")
     if options.random_start:
         command.append("--random-start")
     if not options.arrays:
@@ -229,7 +247,7 @@ def _run_one(
     condition: BlurCondition,
     trial: int,
     seed: int,
-    phone: tuple[float, float, float],
+    phone: tuple[float, float, float] | None,
     steps: int,
     timeout_s: float,
     log_path: Path,
@@ -301,9 +319,6 @@ def _run_one(
         "kernel_size": condition.kernel_size,
         "trial": trial,
         "seed": seed,
-        "phone_x": phone[0],
-        "phone_y": phone[1],
-        "phone_yaw_deg": phone[2],
         "random_start": options.random_start,
         "steps": steps,
         "detected": bool(detected),
@@ -318,6 +333,10 @@ def _run_one(
         "raw_log": str(raw_log),
         "raw_log_ok": raw_log.exists(),
     })
+    fallback_phone = phone if phone is not None else (None, None, None)
+    for key, fallback in zip(("phone_x", "phone_y", "phone_yaw_deg"), fallback_phone):
+        value = (metrics or {}).get(key)
+        row[key] = fallback if value is None else value
     if not row["success"] and metrics is not None and metrics.get("success"):
         row["failure_stage"] = row.get("failure_stage") or "exit_status"
     return row
@@ -434,24 +453,34 @@ def check_pairing(rows: list[dict]) -> list[str]:
         key = (float(row.get("smoke", 0.0) or 0.0), row["blur_mode"], row["sigma"], row["seed"])
         groups.setdefault(key, []).append(row)
     problems = []
-    fields = ("start_x", "start_y", "start_yaw_deg", "phone_x", "phone_y", "phone_yaw_deg",
-              "threshold_px")
+    def logged_values(group, field):
+        values = {r[field] for r in group if r.get(field) not in (None, "")}
+        if field in PAIRING_NUMERIC_FIELDS:
+            values = {round(float(value), 6) for value in values}
+        return values
+
     for key, group in sorted(groups.items(), key=lambda kv: str(kv[0])):
-        for f in fields:
-            values = {round(float(r[f]), 6) for r in group if r.get(f) not in (None, "")}
+        for f in PAIRING_FIELDS:
+            values = logged_values(group, f)
             if len(values) > 1:
                 problems.append(f"condition {key}: {f} differs across methods: {sorted(values)}")
-    # A seed's start pose must also be the same in every condition.
+    # A seed's layout, start, phone and threshold match across conditions too.
     by_seed: dict = {}
     for row in rows:
-        if row.get("start_x") in (None, ""):
+        by_seed.setdefault(row["seed"], []).append(row)
+    for seed, group in sorted(by_seed.items()):
+        conditions = {(r.get("smoke"), r["blur_mode"], r["sigma"]) for r in group}
+        if len(conditions) < 2:
             continue
-        by_seed.setdefault(row["seed"], set()).add(
-            (round(float(row["start_x"]), 6), round(float(row["start_y"]), 6),
-             round(float(row["start_yaw_deg"]), 6)))
-    for seed, starts in sorted(by_seed.items()):
+        start_fields = ("start_x", "start_y", "start_yaw_deg")
+        starts = {tuple(round(float(r[f]), 6) for f in start_fields) for r in group
+                  if all(r.get(f) not in (None, "") for f in start_fields)}
         if len(starts) > 1:
             problems.append(f"seed {seed}: start pose differs across conditions: {sorted(starts)}")
+        for f in PAIRING_FIELDS[3:]:
+            values = logged_values(group, f)
+            if len(values) > 1:
+                problems.append(f"seed {seed}: {f} differs across conditions: {sorted(values)}")
     return problems
 
 
@@ -472,7 +501,7 @@ def _sha256(path: Path) -> str | None:
         return None
 
 
-def build_manifest(args, conditions, seeds, total_runs) -> dict:
+def build_manifest(args, conditions, seeds, total_runs, layout_config) -> dict:
     status = _git("status", "--porcelain")
     return {
         "created": datetime.now().isoformat(timespec="seconds"),
@@ -487,6 +516,8 @@ def build_manifest(args, conditions, seeds, total_runs) -> dict:
         "platform": platform.platform(),
         "conditions": [vars(c) for c in conditions],
         "seeds": list(seeds),
+        "layouts": {str(seed): random_layout(seed, layout_config).record() if layout_config is not None
+                    else reference_record() for seed in seeds},
         "methods": list(args.methods),
         "total_runs": total_runs,
         "csv_columns": list(TRIAL_COLUMNS),
@@ -543,6 +574,10 @@ def main() -> None:
     parser.add_argument("--fixed-start", action="store_true",
                         help="start every run at the fixed default pose (-3.5, 0, 0) "
                              "instead of the paired random start (D-032.4)")
+    add_layout_args(parser, default="random")
+    parser.add_argument("--surface", choices=("any", "floor", "furniture"), default=None,
+                        help="phone support (random rooms default to any; reference uses "
+                             "the coffee table unless this option is given)")
     parser.add_argument("--no-arrays", action="store_true",
                         help="skip the per-run .npz (beliefs and observed cells per look)")
     parser.add_argument("--filmstrips", action="store_true",
@@ -562,6 +597,7 @@ def main() -> None:
         ),
     )
     args = parser.parse_args()
+    layout_config = parse_layout_config(parser, args)
     if args.trials <= 0:
         parser.error("--trials must be positive")
     if args.timeout_s <= 0:
@@ -570,6 +606,8 @@ def main() -> None:
         parser.error("--workers must be positive")
     if args.steps <= 0:
         parser.error("--steps must be positive")
+    if args.seed < 0:
+        parser.error("--seed must be non-negative")
     blur_flags = [flag for flag, value in (
         ("--modes", args.modes), ("--sigmas", args.sigmas),
         ("--kernel-size", args.kernel_size),
@@ -599,7 +637,7 @@ def main() -> None:
         f"Experiment: {args.trials} paired trials x {len(args.methods)} methods "
         f"x {len(conditions)} conditions = {total_runs} runs "
         f"(workers={args.workers}, steps={args.steps}, "
-        f"start={'fixed' if args.fixed_start else 'paired random'})",
+        f"layout={args.layout}, start={'fixed' if args.fixed_start else 'paired random'})",
         flush=True,
     )
     if args.dry_run:
@@ -613,23 +651,26 @@ def main() -> None:
     output_dir = Path(args.output_dir)
     logs_dir = output_dir / "logs"
     raw_dir = output_dir / "raw"
-    output_dir.mkdir(parents=True, exist_ok=True)
     trials_path = output_dir / "trials.csv"
     if trials_path.exists():
         parser.error(f"trial output already exists: {trials_path}")
+    try:
+        manifest = build_manifest(args, conditions, seeds, total_runs, layout_config)
+    except RuntimeError as error:
+        parser.error(str(error))
     logs_dir.mkdir(parents=True, exist_ok=True)
     raw_dir.mkdir(parents=True, exist_ok=True)
-    manifest = build_manifest(args, conditions, seeds, total_runs)
     manifest_path = output_dir / "manifest.json"
     _write_json(manifest_path, manifest)
 
     rows = []
     jobs = []
     run_number = 0
+    sampled_reference = args.layout == "reference" and args.surface is None
     for condition in conditions:
         for trial in range(1, args.trials + 1):
             seed = args.seed + trial - 1
-            phone = _phone_pose_for_seed(seed)
+            phone = _phone_pose_for_seed(seed) if sampled_reference else None
             for method in args.methods:
                 run_number += 1
                 run_id = (f"{run_number:04d}_{method}_smoke{condition.smoke:g}_"
@@ -640,6 +681,9 @@ def main() -> None:
                     arrays=not args.no_arrays,
                     camera_dir=(output_dir / "camera" / run_id) if args.filmstrips else None,
                     run_id=run_id,
+                    layout=args.layout,
+                    surface=args.surface,
+                    layout_config=layout_config,
                 )
                 jobs.append((method, condition, trial, seed, phone, logs_dir / f"{run_id}.log",
                              options))
@@ -696,6 +740,11 @@ def main() -> None:
                                 writer, file)
 
     problems = check_pairing(rows)
+    for row in rows:
+        actual = row.get("layout_id")
+        expected = manifest["layouts"][str(row["seed"])]["id"]
+        if actual is not None and actual != expected:
+            problems.append(f"{row.get('run_id')}: layout {actual} differs from expected {expected}")
     for p in problems:
         print(f"WARNING (pairing): {p}", flush=True)
     manifest.update(
@@ -705,6 +754,8 @@ def main() -> None:
         rows_with_metrics=sum(r.get("phone_detected") is not None for r in rows),
         raw_logs_ok=sum(bool(r.get("raw_log_ok")) for r in rows),
         pairing_ok=not problems,
+        pairing_rows_with_identity=sum(all(r.get(field) not in (None, "")
+                                           for field in PAIRING_FIELDS) for r in rows),
         pairing_problems=problems,
     )
     _write_json(manifest_path, manifest)

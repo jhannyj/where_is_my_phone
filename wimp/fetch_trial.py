@@ -27,6 +27,8 @@ from pydrake.all import RigidTransform, RollPitchYaw, Simulator
 
 from wimp import scene, sim
 from wimp.grasping.antipodal import PAD_CENTER_Y
+from wimp.layout import add_layout_args, random_layout, reference_record
+from wimp.phone_placement import sample_reachable_phone
 from wimp.trial_log import fail, wrap_deg
 
 # The phone's default pose (x, y, yaw in degrees) on the coffee table, as in
@@ -50,6 +52,7 @@ def add_trial_args(ap) -> None:
     ap.add_argument("--random-start", action="store_true",
                     help="collision-free start pose drawn from --seed (D-032.4): the same "
                          "for both methods and every smoke level at a given seed")
+    add_layout_args(ap, default="reference")
     ap.add_argument("--trial-log", default=None, metavar="PATH.json",
                     help="write this run's raw trial log (per-look records, contacts, "
                          "timeline) here, plus PATH.npz with per-look arrays")
@@ -92,6 +95,47 @@ def resolve_start(args, ps):
     if args.random_start:
         return random_start_pose(args.seed, free), "random"
     return np.asarray(ps.default_base_q(), dtype=float), "default"
+
+
+def resolve_trial_layout(args, rec, layout_config):
+    try:
+        layout = random_layout(args.seed, layout_config) if layout_config is not None else None
+    except RuntimeError as error:
+        fail("layout_generation", str(error))
+    details = reference_record() if layout is None else layout.record()
+    rec.set(layout=args.layout, layout_id=details["id"], layout_seed=details.get("seed"))
+    rec.config(layout=details)
+    print(f"Room layout: {details['id']} (trial seed {args.seed})", flush=True)
+    return layout
+
+
+def nbv_cache_path(layout):
+    output = os.path.join(scene.REPO_ROOT, "outputs")
+    if layout is None:
+        return os.path.join(output, "nbv_cache.npz")
+    return os.path.join(output, "nbv_cache", f"{layout.id}.npz")
+
+
+def resolve_trial_phone(args, ps, q_start, layout, rec):
+    if args.phone:
+        rec.set(phone_surface="furniture", phone_support="coffee_table")
+        return scene.phone_on_table(*args.phone)
+    if layout is not None or args.random_phone:
+        try:
+            placement = sample_reachable_phone(ps, q_start, args.seed, args.surface, layout)
+        except RuntimeError as error:
+            fail("phone_placement", str(error))
+        rec.set(phone_surface=placement.surface, phone_support=placement.support)
+        rec.config(phone_placement={"surface": placement.surface, "support": placement.support,
+                                    "attempts": placement.attempts,
+                                    "inspection_base": placement.inspection_base,
+                                    "grasp_base": placement.grasp_base})
+        print(f"Random phone ({placement.surface}, {placement.support}): "
+              f"position={np.round(placement.pose.translation(), 3)}, "
+              f"draws={placement.attempts}", flush=True)
+        return placement.pose
+    rec.set(phone_surface="furniture", phone_support="coffee_table")
+    return None
 
 
 def pose_summary(X: RigidTransform):
@@ -157,7 +201,7 @@ def record_timeline(rec, timeline, t_search):
     return phases
 
 
-def simulate_and_score(rec, timeline, t_search, phone_pose, meshcat=None, draw=None):
+def simulate_and_score(rec, timeline, t_search, phone_pose, meshcat=None, draw=None, layout=None):
     """Phase 3: simulate the whole run with the D-026 contact monitor and
     fill in the outcome fields. ``draw(meshcat)`` adds the run's drawings
     before simulating (only with a viewer).
@@ -170,7 +214,7 @@ def simulate_and_score(rec, timeline, t_search, phone_pose, meshcat=None, draw=N
     phases = record_timeline(rec, timeline, t_search)
     diagram, plant, visualizer, logs = sim.build_sim(
         meshcat, timeline.base, timeline.arm, timeline.gripper, phone_pose=phone_pose,
-        monitor_contacts=True, phases=phases)
+        monitor_contacts=True, phases=phases, layout=layout)
     if meshcat is not None and draw is not None:
         draw(meshcat)
     simulator = Simulator(diagram)

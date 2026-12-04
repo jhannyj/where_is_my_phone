@@ -30,6 +30,7 @@ update_after_observed_miss, still available.)
 from dataclasses import dataclass
 from functools import lru_cache
 import hashlib
+import fcntl
 import json
 import os
 import tempfile
@@ -355,10 +356,10 @@ def wrap(a):
     return (a + np.pi) % (2 * np.pi) - np.pi
 
 
-def make_cells():
+def make_cells(layout=None):
     """Return the (C, 3) world-frame grid points on upward-facing scene surfaces."""
     _, _, cells = generate_top_surface_grid(
-        grid_size=CELL_SPACING, edge_inset=0.05
+        grid_size=CELL_SPACING, edge_inset=0.05, layout=layout
     )
     return cells
 
@@ -376,17 +377,26 @@ def is_collision_free(x, y, yaw):
     return ps.is_free(q)
 
 
-def make_viewpoints():
+def make_viewpoints(layout=None):
     """Return an (N, 3) array of collision-free (x, y, yaw) poses."""
     xs = np.arange(ROOM[0], ROOM[1] + 1e-9, VIEW_SPACING)
     ys = np.arange(ROOM[2], ROOM[3] + 1e-9, VIEW_SPACING)
     yaws = np.linspace(-np.pi, np.pi, N_HEADINGS, endpoint=False)
+    free = is_collision_free
+    if layout is not None:
+        from pydrake.all import RigidTransform
+
+        ps = PlanningScene(layout=layout, phone_pose=RigidTransform([0, 0, -10]))
+
+        def free(x, y, yaw):
+            return ps.is_free(ps.full_q(q_base=(x, y, yaw)))
+
     poses = [
         (x, y, yaw)
         for x in xs
         for y in ys
         for yaw in yaws
-        if is_collision_free(x, y, yaw)
+        if free(x, y, yaw)
     ]
     return np.asarray(poses, dtype=float).reshape((-1, 3))
 
@@ -716,6 +726,7 @@ def _nbv_cache_inputs():
         os.path.join(root, "wimp", "grid_collisions.py"),
         os.path.join(root, "wimp", "planning", "planning_scene.py"),
         os.path.join(root, "wimp", "scene.py"),
+        os.path.join(root, "wimp", "layout.py"),
     ]
     for folder in ("living_room_scene", "models"):
         for name in sorted(os.listdir(os.path.join(root, folder))):
@@ -724,7 +735,7 @@ def _nbv_cache_inputs():
     return files
 
 
-def nbv_cache_key() -> str:
+def nbv_cache_key(layout=None) -> str:
     """Hash of everything the cached (cells, viewpoints, R) depend on.
 
     Any edit to NBV_Selection.py (camera model, frustum, viewpoint grid,
@@ -735,6 +746,8 @@ def nbv_cache_key() -> str:
     never carry another condition's (or an old calibration's) parameters.
     """
     h = hashlib.sha256(f"nbv-cache-format-{NBV_CACHE_FORMAT}".encode())
+    if layout is not None:
+        h.update(layout.id.encode())
     for path in _nbv_cache_inputs():
         h.update(os.path.basename(path).encode())
         with open(path, "rb") as f:
@@ -766,7 +779,7 @@ def _visibility_matrix_chunked(viewpoints, cells, detection=None, chunk=64):
     return _apply_detection(_frustum_range_chunked(viewpoints, cells, chunk), detection)
 
 
-def load_or_build_nbv(cache_path: str, detection=None):
+def load_or_build_nbv(cache_path: str, detection=None, layout=None):
     """(cells, viewpoints, P) with P the map-independent detection matrix
     for ``detection`` (the trial's calibrated model, D-024; default clear
     air). Occlusion comes from the search voxel map at run time (D-023).
@@ -780,28 +793,37 @@ def load_or_build_nbv(cache_path: str, detection=None):
     """
     if detection is None:
         detection = detection_model()
-    key = nbv_cache_key()
+    key = nbv_cache_key() if layout is None else nbv_cache_key(layout)
+    directory = os.path.dirname(os.fspath(cache_path)) or "."
+    os.makedirs(directory, exist_ok=True)
+    # Paired jobs may start at the same time and request the same 100 MB
+    # grid. The advisory lock is released by the OS if a worker is killed.
+    with open(f"{cache_path}.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        cells, viewpoints, R = _load_or_build_ranges(cache_path, key, directory, layout)
+    return cells, viewpoints, _apply_detection(R, detection)
+
+
+def _load_or_build_ranges(cache_path, key, directory, layout):
     if os.path.exists(cache_path):
         with np.load(cache_path) as data:
             stored = str(data["key"]) if "key" in data.files else None
             if stored == key:
-                return (data["cells"], data["viewpoints"],
-                        _apply_detection(data["R"], detection))
+                return data["cells"], data["viewpoints"], data["R"]
         print(f"NBV cache {cache_path} is stale (model or scene changed); rebuilding.")
 
-    cells = make_cells()
-    viewpoints = make_viewpoints()
+    cells = make_cells() if layout is None else make_cells(layout)
+    viewpoints = make_viewpoints() if layout is None else make_viewpoints(layout)
     R = _frustum_range_chunked(viewpoints, cells)
     seen = np.isfinite(R).any(axis=0)
     cells, R = cells[seen], np.ascontiguousarray(R[:, seen])
 
-    os.makedirs(os.path.dirname(cache_path), exist_ok=True)
     # Atomic write so parallel workers don't read a half-written file
-    fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(cache_path), suffix=".npz")
+    fd, tmp_path = tempfile.mkstemp(dir=directory, suffix=".npz")
     os.close(fd)
     np.savez(tmp_path, cells=cells, viewpoints=viewpoints, R=R, key=np.array(key))
     os.replace(tmp_path, cache_path)
-    return cells, viewpoints, _apply_detection(R, detection)
+    return cells, viewpoints, R
 
 def main(max_steps=60):
     from wimp.perception.zed_detector import VirtualZedRedPixelDetector

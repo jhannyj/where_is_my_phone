@@ -55,6 +55,7 @@ class WristRgbdCamera:
         smoke=None,
         seed: int = 0,
         render_gripper: bool = False,
+        layout=None,
     ):
         self.blur = blur
         self.smoke = as_smoke(smoke)
@@ -62,7 +63,7 @@ class WristRgbdCamera:
         builder = DiagramBuilder()
         plant, scene_graph = AddMultibodyPlantSceneGraph(builder, time_step=1e-3)
         parser = Parser(plant)
-        scene.load_scene(parser, phone_pose=phone_pose)
+        scene.load_scene(parser, phone_pose=phone_pose, layout=layout)
         plant.Finalize()
         if not render_gripper:
             hide_gripper_from_renderers(plant, scene_graph)

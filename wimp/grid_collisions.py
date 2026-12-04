@@ -24,13 +24,11 @@ from pydrake.all import (
     AddMultibodyPlantSceneGraph,
     Box,
     DiagramBuilder,
-    LoadModelDirectives,
     Meshcat,
     MeshcatVisualizer,
     MeshcatVisualizerParams,
     Parser,
     PointCloud,
-    ProcessModelDirectives,
     Rgba,
     Role,
 )
@@ -252,34 +250,9 @@ def scene_paths():
 #     )
 
 #     return diagram, builder, cells
-def generate_top_surface_grid(grid_size=GRID_SIZE, edge_inset=EDGE_INSET):
-    """Generate top-face points for all horizontal box collision geometries."""
-    repo_root, scene_dir, directives = scene_paths()
-
-    if not directives.is_file():
-        raise FileNotFoundError(
-            f"Living-room scene directives not found: {directives}"
-        )
-
-    builder = DiagramBuilder()
-    plant, scene_graph = AddMultibodyPlantSceneGraph(builder, time_step=0.0)
-    parser = Parser(plant)
-    parser.package_map().Add("living_room", str(scene_dir))
-
-    ProcessModelDirectives(
-        LoadModelDirectives(str(directives)),
-        plant,
-        parser,
-    )
-    plant.Finalize()
-
-    diagram = builder.Build()
-    context = diagram.CreateDefaultContext()
-    scene_graph_context = scene_graph.GetMyContextFromRoot(context)
-    query_object = scene_graph.get_query_output_port().Eval(scene_graph_context)
+def horizontal_surface_boxes(plant, query_object):
+    """Yield environment box geometries with a horizontal top face."""
     inspector = query_object.inspector()
-
-    horizontal_cells = []
     for geometry_id in inspector.GetAllGeometryIds(Role.kProximity):
         shape = inspector.GetShape(geometry_id)
         if not isinstance(shape, Box):
@@ -291,7 +264,7 @@ def generate_top_surface_grid(grid_size=GRID_SIZE, edge_inset=EDGE_INSET):
             continue
 
         model_name = plant.GetModelInstanceName(body.model_instance())
-        if model_name == "phone":
+        if model_name == "phone" or model_name in scene.ROBOT_INSTANCES:
             continue
 
         X_WG = query_object.GetPoseInWorld(geometry_id)
@@ -299,9 +272,30 @@ def generate_top_surface_grid(grid_size=GRID_SIZE, edge_inset=EDGE_INSET):
         if world_z_axis.dot(np.array([0.0, 0.0, 1.0])) < 0.99:
             continue
 
+        if shape.height() >= 0.02:
+            yield geometry_id, model_name, X_WG, shape
+
+
+def build_room_geometry(layout=None):
+    """Build the room-only diagram used for support geometry queries."""
+    builder = DiagramBuilder()
+    plant, scene_graph = AddMultibodyPlantSceneGraph(builder, time_step=0.0)
+    scene.load_room(Parser(plant), layout=layout)
+    plant.Finalize()
+    diagram = builder.Build()
+    return diagram, builder, plant, scene_graph
+
+
+def generate_top_surface_grid(grid_size=GRID_SIZE, edge_inset=EDGE_INSET, layout=None):
+    """Generate top-face points for all horizontal box collision geometries."""
+    diagram, builder, plant, scene_graph = build_room_geometry(layout)
+    context = diagram.CreateDefaultContext()
+    scene_graph_context = scene_graph.GetMyContextFromRoot(context)
+    query_object = scene_graph.get_query_output_port().Eval(scene_graph_context)
+
+    horizontal_cells = []
+    for _, _, X_WG, shape in horizontal_surface_boxes(plant, query_object):
         width, depth, height = shape.width(), shape.depth(), shape.height()
-        if height < 0.02:
-            continue
 
         inset_x = min(edge_inset, width / 2.0)
         inset_y = min(edge_inset, depth / 2.0)

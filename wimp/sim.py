@@ -267,7 +267,7 @@ class ContactMonitor(LeafSystem):
 
 # ---------------------------------------------------------------- diagram
 def build_sim(meshcat, base_traj, arm_traj, gripper_traj, time_step=0.001, phone_pose=None,
-              monitor_contacts: bool = False, phases=None):
+              monitor_contacts: bool = False, phases=None, layout=None):
     """Simulation diagram tracking the three reference trajectories.
 
     ``meshcat=None``: no visualizer (trial runs; the returned visualizer is
@@ -285,7 +285,8 @@ def build_sim(meshcat, base_traj, arm_traj, gripper_traj, time_step=0.001, phone
         builder,
     )
     base_start = np.asarray(base_traj.value(base_traj.start_time()), float).ravel()
-    scene.load_scene(Parser(plant), base_start=tuple(base_start[:3]), phone_pose=phone_pose)
+    scene.load_scene(Parser(plant), base_start=tuple(base_start[:3]), phone_pose=phone_pose,
+                     layout=layout)
     base = plant.GetModelInstanceByName(scene.BASE_INSTANCE)
     arm = plant.GetModelInstanceByName(scene.ARM_INSTANCE)
     wsg = plant.GetModelInstanceByName(scene.GRIPPER_INSTANCE)

@@ -40,19 +40,22 @@ from pydrake.all import (
     PointCloud,
     RigidTransform,
     Rgba,
-    RotationMatrix,
 )
 
 from wimp import scene, sim
 from wimp.adding_noise.blur import RgbdBlurConfig
 from wimp.adding_noise.smoke import SmokeConfig
 from wimp.grasping.antipodal import pca_top_down_grasps
+from wimp.layout import parse_layout_config
 from wimp.fetch_timeline import build_fetch_timeline, end_pose
 from wimp.fetch_trial import (
     add_trial_args,
+    nbv_cache_path,
     record_phone_estimate,
     record_trial_setup,
     resolve_start,
+    resolve_trial_layout,
+    resolve_trial_phone,
     save_replay,
     simulate_and_score,
     true_phone_pose,
@@ -89,14 +92,13 @@ from wimp.NBV_Selection import (
     detection_model,
     load_or_build_nbv,
 )
+from wimp.phone_placement import PHONE_SIZE
 from wimp.search_loop import DEFAULT_SEARCH_STEPS, run_search
 from wimp.search_voxel_map import SearchVoxelMap
 from wimp.trial_log import TrialRecorder, fail
 
-PHONE_SIZE = (0.075, 0.15, 0.015)
 LIFT_HEIGHT = 0.15
 DT = 0.01
-SPAWN_DROP_CLEARANCE = 0.01  # 10 mm above surface to avoid initial penetration
 
 
 def audio_cell_likelihood(
@@ -190,7 +192,10 @@ def main():
     ap.add_argument("--wait", action="store_true")
     add_trial_args(ap)
     args = ap.parse_args()
+    layout_config = parse_layout_config(ap, args)
     args._argv = sys.argv[1:]
+    if args.layout == "random" and args.phone is not None:
+        ap.error("--phone overrides the reference coffee table; use --surface for a random layout")
     if args.no_meshcat and args.wait:
         ap.error("--wait needs Meshcat; drop --no-meshcat")
     try:
@@ -202,17 +207,18 @@ def main():
     rec = TrialRecorder("audio_visual", trial_log=args.trial_log,
                         save_arrays=not args.no_arrays)
     with rec.guard():
-        _run(args, smoke, rec)
+        _run(args, smoke, rec, layout_config)
 
 
-def _run(args, smoke, rec):
+def _run(args, smoke, rec, layout_config):
     blur_config = RgbdBlurConfig(
         mode=args.blur_mode, sigma=args.blur_sigma, kernel_size=args.blur_kernel_size
     )
     rng = np.random.default_rng(args.seed)
     t_all = time.time()
 
-    ps = PlanningScene(phone_pose=RigidTransform([0.0, 0.0, -10.0]))
+    layout = resolve_trial_layout(args, rec, layout_config)
+    ps = PlanningScene(phone_pose=RigidTransform([0.0, 0.0, -10.0]), layout=layout)
     planner = (
         CarBasePlanner(ps, turning_radius=args.radius) if args.car else BasePlanner(ps)
     )
@@ -239,8 +245,9 @@ def _run(args, smoke, rec):
         f"log-spread {counts.sigma:.2f}",
         flush=True,
     )
-    nbv_cache = os.path.join(scene.REPO_ROOT, "outputs", "nbv_cache.npz")
-    cells, viewpoints, P = load_or_build_nbv(nbv_cache, detection=detection)
+    cells, viewpoints, P = load_or_build_nbv(
+        nbv_cache_path(layout), detection=detection, layout=layout
+    )
     print(f"NBV setup: {len(cells)} visible surface cells, {len(viewpoints)} viewpoints")
 
     # Start pose (D-032.4): fixed default, --start, or --random-start (drawn
@@ -248,41 +255,11 @@ def _run(args, smoke, rec):
     q_start, start_source = resolve_start(args, ps)
     print(f"Start pose ({start_source}): {np.round(q_start, 3)}", flush=True)
 
-    # Choose phone pose (CLI override, random surface, or default)
-    if args.phone:
-        phone_pose = scene.phone_on_table(*args.phone)
-    elif args.random_phone:
-        start_xy = q_start[:2]
-        in_bounds = (np.abs(cells[:, 0]) < 4.5) & (np.abs(cells[:, 1]) < 4.5)
-        far_enough = (np.linalg.norm(cells[:, :2] - start_xy, axis=1) > 1.2) & in_bounds
-
-        if args.surface == "floor":
-            mask = (cells[:, 2] < 0.05) & far_enough
-        elif args.surface == "furniture":
-            mask = (cells[:, 2] >= 0.05) & far_enough
-        else:
-            mask = far_enough
-
-        valid_cells = cells[mask]
-        if len(valid_cells) == 0:
-            raise RuntimeError(f"No valid cells found for surface='{args.surface}'")
-        pick = valid_cells[rng.integers(len(valid_cells))]
-        yaw = float(rng.uniform(-np.pi, np.pi))
-        phone_pose = RigidTransform(
-            RotationMatrix.MakeZRotation(yaw),
-            pick + np.array([0.0, 0.0, PHONE_SIZE[2] / 2.0 + SPAWN_DROP_CLEARANCE]),
-        )
-        print(
-            f"Random phone ({args.surface}): pos={np.round(phone_pose.translation(), 3)}, "
-            f"yaw={np.rad2deg(yaw):.1f} deg"
-        )
-    else:
-        phone_pose = None
-
+    phone_pose = resolve_trial_phone(args, ps, q_start, layout, rec)
     X_phone = true_phone_pose(phone_pose)     # evaluation only (and the sound source)
     audio_env = AudioEnvironment(X_phone.translation(), rng)
     detector = VirtualZedRedPixelDetector(
-        phone_pose=phone_pose, seed=args.seed, blur=blur_config, smoke=smoke
+        phone_pose=phone_pose, seed=args.seed, blur=blur_config, smoke=smoke, layout=layout
     )
     print(
         f"Virtual ZED red-pixel threshold: {detector.minimum_red_pixels} "
@@ -445,7 +422,7 @@ def _run(args, smoke, rec):
     )
 
     wrist_camera = WristRgbdCamera(
-        phone_pose=phone_pose, blur=blur_config, smoke=smoke, seed=args.seed
+        phone_pose=phone_pose, blur=blur_config, smoke=smoke, seed=args.seed, layout=layout
     )
     points_W, _ = wrist_camera.red_points_world(
         inspection.q_base, inspection.q_arm
@@ -474,7 +451,7 @@ def _run(args, smoke, rec):
 
 
     t0 = time.time()
-    grasps = GripperChecker(X_WO_est).filter(raw_grasps)
+    grasps = GripperChecker(X_WO_est, layout=layout).filter(raw_grasps)
     rec.phase2(raw_grasps=len(raw_grasps), grasps=len(grasps))
     if not grasps:
         fail("grasp_candidates", "No collision-free grasps found.")
@@ -579,7 +556,7 @@ def _run(args, smoke, rec):
     # every step (D-026).
     meshcat = None if args.no_meshcat else scene.start_meshcat()
     success, _ = simulate_and_score(rec, timeline, search.search_time_s, phone_pose,
-                                    meshcat=meshcat, draw=draw)
+                                    meshcat=meshcat, draw=draw, layout=layout)
     # TRIAL_METRICS contract (tests/test_trial_metrics_contract.py): these
     # four keys are in every line; the rest are in wimp/trial_log.METRIC_KEYS.
     rec.set(**{

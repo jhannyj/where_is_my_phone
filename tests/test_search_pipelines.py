@@ -91,7 +91,7 @@ class FakeDetector:
     instances = []
     script = ()
 
-    def __init__(self, phone_pose=None, seed=0, blur=None, smoke=None):
+    def __init__(self, phone_pose=None, seed=0, blur=None, smoke=None, layout=None):
         self.minimum_red_pixels = 50
         self.looks = []
         self.smoke = smoke
@@ -159,7 +159,7 @@ def _patch_pipeline(module, monkeypatch, small_nbv, extra_args=(), script=(),
     monkeypatch.setattr(module, "BasePlanner", lambda *a, **k: object())
     loaded.clear()
 
-    def fake_load(path, detection=None):
+    def fake_load(path, detection=None, layout=None):
         loaded.append(detection)
         return small_nbv
 

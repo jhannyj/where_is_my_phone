@@ -1,0 +1,9 @@
+<?xml version="1.0" ?>
+<sdf version="1.8">
+  <model name="side_table">
+    <link name="base_link">
+      <collision name="cabinet"><pose>0 0 0.265 0 0 0</pose><geometry><box><size>0.52 0.52 0.53</size></box></geometry></collision>
+      <visual name="cabinet"><pose>0 0 0.265 0 0 0</pose><geometry><box><size>0.52 0.52 0.53</size></box></geometry><material><diffuse>0.25 0.42 0.43 1</diffuse></material></visual>
+    </link>
+  </model>
+</sdf>

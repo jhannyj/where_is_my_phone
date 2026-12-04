@@ -84,6 +84,7 @@ METRIC_KEYS = REQUIRED_METRIC_KEYS + (
     # trial identity
     "method", "smoke", "blur_mode", "blur_sigma", "blur_kernel_size", "seed",
     "steps_limit", "planner",
+    "layout", "layout_id", "layout_seed",
     # outcome (D-026)
     "success_lift_only", "collision_free", "lifted", "in_hand", "lift_cm",
     "phone_to_pads_cm", "failure_stage", "failure_reason",
@@ -94,7 +95,7 @@ METRIC_KEYS = REQUIRED_METRIC_KEYS + (
     # start pose (D-032.4)
     "start_x", "start_y", "start_yaw_deg", "start_source", "start_phone_distance_m",
     # phone: true and estimated (evaluation only)
-    "phone_x", "phone_y", "phone_z", "phone_yaw_deg",
+    "phone_x", "phone_y", "phone_z", "phone_yaw_deg", "phone_surface", "phone_support",
     "phone_est_x", "phone_est_y", "phone_est_z", "phone_est_yaw_deg",
     "phone_est_error_m", "phone_est_error_xy_m", "phone_est_yaw_error_deg",
     "approach_target_error_m",
@@ -147,6 +148,7 @@ BELIEF_STAT_KEYS = ("entropy", "max", "at_phone", "near_phone", "map_error_m")
 PHASES = ("search", "approach", "inspect", "park", "grasp", "lift")
 # Short failure codes (failure_stage); free text is in failure_reason.
 FAILURE_STAGES = (
+    "layout_generation",    # requested furniture and clearance did not fit
     "not_detected",          # search ended without reaching the threshold
     "handoff",               # too few red depth points to locate the phone (D-017)
     "approach",              # audio-visual: no base pose near the depth estimate

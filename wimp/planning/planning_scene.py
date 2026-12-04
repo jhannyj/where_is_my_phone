@@ -64,9 +64,9 @@ def stabilize_default_quaternions(plant, max_rounds: int = 5) -> int:
 
 
 class PlanningScene:
-    def __init__(self, scene_file: str = scene.SCENE_FILE, phone_pose=None):
+    def __init__(self, scene_file: str = scene.SCENE_FILE, phone_pose=None, layout=None):
         builder = RobotDiagramBuilder(time_step=0.0)
-        scene.load_scene(builder.parser(), scene_file, phone_pose=phone_pose)
+        scene.load_scene(builder.parser(), scene_file, phone_pose=phone_pose, layout=layout)
         self.diagram = builder.Build()
         self.plant = self.diagram.plant()
         self.idx = scene.robot_indices(self.plant)

@@ -191,6 +191,7 @@ class VirtualZedRedPixelDetector:
         blur: RgbdBlurConfig = RgbdBlurConfig(),
         smoke=None,
         render_gripper: bool = False,
+        layout=None,
     ):
         self.minimum_red_pixels = draw_red_pixel_threshold(seed)
         self.blur = blur
@@ -200,7 +201,7 @@ class VirtualZedRedPixelDetector:
         builder = DiagramBuilder()
         plant, scene_graph = AddMultibodyPlantSceneGraph(builder, time_step=1e-3)
         parser = Parser(plant)
-        scene.load_scene(parser, phone_pose=phone_pose)
+        scene.load_scene(parser, phone_pose=phone_pose, layout=layout)
         plant.Finalize()
         if not render_gripper:
             hide_gripper_from_renderers(plant, scene_graph)

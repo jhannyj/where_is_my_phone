@@ -213,13 +213,14 @@ for the rest, and its depth return drops out (no data) with probability
 far objects lose their colour first and the phone's detection range shrinks
 with smoke (clear air: up to about 3 m; smoke 0.9: about 1.5 m).
 
-Run the full paired experiment inside Docker:
+Run the full paired experiment inside Docker with a randomized room and
+reachable phone pose for each seed:
 
 ```sh
 ./docker_run.sh python -m wimp.adding_noise.run_trials
-# a small pilot (24 runs, about 30 min with 4 workers):
+# a small pipeline check (24 runs with 4 workers):
 ./docker_run.sh python -m wimp.adding_noise.run_trials --trials 3 --workers 4 \
-  --output-dir outputs/trials/pilot
+  --output-dir outputs/trials/layout_check
 ```
 
 By default this runs **50 paired trials** for visual-only and audio-visual
@@ -227,19 +228,48 @@ search at the smoke levels `0`, `0.3`, `0.6` and `0.9` (400 fetch runs;
 `--smoke-levels` picks other levels), each with a **60-look search budget**
 (D-032.1; `--steps`) and a **random start pose** (D-032.4; `--fixed-start`
 for the old fixed start). Trial *i* uses seed `--seed + i - 1` for every
-method and level; the seed fixes the phone pose (on the coffee table), the
-start pose and the red-pixel threshold, so the runs are paired (checked
-after the batch: `pairing_ok` in the manifest). Trial runs never open
+method and level. The seed fixes the furniture arrangement, reachable phone
+pose, start pose and red-pixel threshold (checked across runs by `pairing_ok`
+in the manifest). `--layout reference` reproduces the original fixed room
+with phones on the coffee table. Use `--surface any`, `floor`, or `furniture`
+to select the support sampler, including in the reference room. Trial runs never open
 Meshcat (`--no-meshcat`, and `MESHCAT_PORT` is removed from their
 environment), so parallel workers cannot collide on a port (K-4).
+
+For a single visual replay of seed 1 with the randomized layout and paired
+start used in a batch, run this inside the repo and open `localhost:7000`:
+
+```sh
+./docker_run.sh python -m wimp.visual_fetch --layout random --seed 1 \
+  --random-start --smoke 0 --show-camera --wait
+```
+
+Use `wimp.audio_visual_fetch` for the paired method. Match the batch's
+layout settings, `--surface`, start mode, seed and smoke or blur flags to
+reproduce its setup.
+
+For a denser random room, add `--furniture-count 9` to either fetch demo
+or the batch runner. The default is six pieces. Use `--aisle-width METRES`
+to change the minimum gap between furniture footprints from 1.2 m. Both
+options apply to randomized rooms, and the manifest and trial log record
+the settings. If the requested arrangement cannot fit, try fewer pieces or
+a smaller gap. To add furniture types, put each model's SDF in
+`living_room_scene/` with a `base_link` and add its conservative XY footprint
+to `FURNITURE` in `wimp/layout.py`.
+
+Randomized layouts use `outputs/nbv_cache/<layout_id>.npz` for the shared
+NBV grid (about 100 MB per layout). The reference room uses its existing
+`outputs/nbv_cache.npz` path.
 
 Everything goes into one batch folder, by default
 `outputs/trials/<date-time>/` (written as the runs finish, so a stopped
 batch keeps what it has):
 
 - `manifest.json`: git commit and dirty files, the arguments, the
-  calibration file's SHA-256, start / finish time, conditions, seeds, CSV
-  columns, and at the end the run counts and the pairing check.
+  calibration file's SHA-256, start / finish time, conditions, layout ID and
+  furniture placements by seed, CSV columns, and the run counts and pairing
+  check at the end. `pairing_rows_with_identity` counts rows with the full
+  layout, start, phone and threshold fields available for the check.
 - `trials.csv`: one row per run. Runner columns (`run_id`, `method`,
   `smoke`, `seed`, `phone_*`, `random_start`, `steps`, `detected`,
   `success`, `return_code`, `timed_out`, `failure_reason`, `log_file`,
@@ -247,7 +277,8 @@ batch keeps what it has):
   `success_lift_only`, `collision_free`, `first_collision_pair`,
   `failure_stage`, `detection_look`, `detection_time_s`,
   `coverage_before_detection`, `voxel_known_fraction`, `phone_est_error_m`,
-  `t_search_s` … `t_lift_s`, `start_x/y/yaw_deg`, `threshold_px`), then
+  `t_search_s` … `t_lift_s`, `layout_id`, `phone_z`, `phone_surface`,
+  `phone_support`, `start_x/y/yaw_deg`, `threshold_px`), then
   `search_*` (the `SEARCH_STATS` line) and `motion_search_*` /
   `motion_all_*` (the `BASE_MOTION` lines). `failure_stage` also takes the
   runner's own values `timeout`, `crash`, `no_metrics`.
@@ -259,7 +290,8 @@ batch keeps what it has):
   (`success` or a `failure_stage`).
 - `logs/<run_id>.log`: the full output of each run.
 - `raw/<run_id>.json` (+ `.npz`): the raw per-trial log (schema
-  `wimp-trial-log/1`, documented in `wimp/trial_log.py`): one record per
+  `wimp-trial-log/1`, documented in `wimp/trial_log.py`): the room, phone and
+  reachability witness, along with one record per
   look (pose, sim time, red pixels vs threshold, partial / detect, belief
   entropy and max, belief mass at the true phone cell, coverage so far,
   voxel known-fraction, the audio measurement for method B), capped steps,
@@ -305,9 +337,9 @@ the belief update (median count `k * d^-alpha`, log-normal spread `sigma`)
 for its `--smoke` / `--blur-*` setting from
 `data/calibration/detection_range.json` and prints both (`Detection model
 (D-024, blur ..., smoke ...)`, `Count model (D-030): ...`). Those values are
-measured, not guessed: regenerate them (about 5 minutes; needed after
-changing the camera, the red-pixel detector, the room, the smoke model, or
-to add a smoke or blur level) with
+measured in the reference room and shared by all layouts. Regenerate them
+(about 5 minutes; needed after changing the camera, the phone, the detector
+or the smoke model, or to add a smoke/blur level) with
 
 ```sh
 ./docker_run.sh python -m wimp.calibrate_detection

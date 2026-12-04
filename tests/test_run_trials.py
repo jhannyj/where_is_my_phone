@@ -290,7 +290,8 @@ def test_main_runs_paired_trials_and_writes_csvs(tmp_path, monkeypatch):
     out_dir = tmp_path / "exp"
     monkeypatch.setattr(sys, "argv", [
         "run_trials", "--trials", "2", "--seed", "5", "--experiment", "blur", "--modes", "color",
-        "--sigmas", "1.0", "--workers", "1", "--output-dir", str(out_dir)])
+        "--sigmas", "1.0", "--layout", "reference", "--workers", "1",
+        "--output-dir", str(out_dir)])
     rt.main()
     # 2 conditions (clear + color) x 2 trials x 2 methods.
     assert len(calls) == 8
@@ -318,6 +319,8 @@ def test_main_runs_paired_trials_and_writes_csvs(tmp_path, monkeypatch):
                                   ["--kernel-size", "5"],          # blur option without --experiment blur
                                   ["--smoke-levels", "1.5"],
                                   ["--smoke-levels", "0.3", "0.3"],
+                                  ["--furniture-count", "2"], ["--aisle-width", "nan"],
+                                  ["--layout", "reference", "--furniture-count", "9"],
                                   ["--experiment", "blur", "--smoke-levels", "0.3"]])
 def test_main_rejects_invalid_arguments(monkeypatch, tmp_path, flag):
     monkeypatch.setattr(sys, "argv", ["run_trials", "--dry-run", "--output-dir",
@@ -433,6 +436,39 @@ def test_check_pairing_detects_unpaired_starts_phones_and_thresholds():
     assert len(problems) == 1 and "threshold_px" in problems[0]
     problems = rt.check_pairing([row("visual"), row("visual", smoke=0.6, start_y=0.0)])
     assert len(problems) == 1 and "start pose differs across conditions" in problems[0]
+    problems = rt.check_pairing([row("visual", layout_id="random-1", phone_z=0.0085),
+                                 row("audio_visual", smoke=0.6,
+                                     layout_id="random-2", phone_z=0.4585)])
+    assert any("layout_id differs across conditions" in problem for problem in problems)
+    assert any("phone_z differs across conditions" in problem for problem in problems)
+
+
+def test_random_layout_commands_use_seeded_phone_placement(tmp_path):
+    condition = rt.build_smoke_conditions([0.3])[0]
+    for method in rt.METHOD_MODULES:
+        options = rt.RunOptions(layout="random", surface="floor",
+                                layout_config=rt.LayoutConfig(furniture_count=9, aisle_width=1.0))
+        cmd = rt.build_command(method, condition, 5, None, 60, options, tmp_path / "run.json")
+        assert cmd[cmd.index("--seed") + 1] == "5"
+        assert cmd[cmd.index("--layout") + 1] == "random"
+        assert cmd[cmd.index("--surface") + 1] == "floor"
+        assert cmd[cmd.index("--furniture-count") + 1] == "9"
+        assert cmd[cmd.index("--aisle-width") + 1] == "1.0"
+        assert "--phone" not in cmd and "--random-start" in cmd
+
+
+def test_random_pose_fields_survive_csv_projection(tmp_path, monkeypatch):
+    condition = rt.build_smoke_conditions([0.3])[0]
+    logged_pose = {"phone_x": 0.52, "phone_y": -3.13, "phone_z": 0.0085, "phone_yaw_deg": 42}
+
+    def fake_run(cmd, stdout, **kw):
+        stdout.write(_full_output(**logged_pose))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(rt.subprocess, "run", fake_run)
+    row = rt._run_one("visual", condition, 1, 5, None, 60, 5, tmp_path / "run.log",
+                      rt.RunOptions(layout="random"))
+    assert {key: row[key] for key in logged_pose} == logged_pose
 
 
 def test_default_step_limit_matches_the_search_loop():
@@ -469,6 +505,7 @@ def test_main_writes_batch_folder_with_manifest_raw_logs_and_failures(tmp_path, 
     # Defaults: 60 looks, paired random starts, arrays on, no filmstrips.
     assert {s[2] for s in seen} == {60}
     assert all(s[3].random_start and s[3].arrays and s[3].camera_dir is None for s in seen)
+    assert all(s[3].layout == "random" for s in seen)
     # Every run has its own log and raw log in the batch folder.
     assert len({s[3].raw_log for s in seen}) == len({s[4] for s in seen}) == 8
     assert all(s[3].raw_log.parent == out_dir / "raw" for s in seen)
@@ -478,8 +515,11 @@ def test_main_writes_batch_folder_with_manifest_raw_logs_and_failures(tmp_path, 
                 "finished", "seeds", "conditions", "csv_columns"):
         assert key in manifest
     assert manifest["seeds"] == [0, 1] and manifest["runs_completed"] == 8
+    assert {v["id"] for v in manifest["layouts"].values()} == {
+        rt.random_layout(seed).id for seed in manifest["seeds"]}
     assert manifest["rows_with_metrics"] == manifest["raw_logs_ok"] == 8
     assert manifest["pairing_ok"] is True
+    assert manifest["pairing_rows_with_identity"] == 0  # canned rows omit some identity fields
     with (out_dir / "trials.csv").open() as f:
         reader = csv.DictReader(f)
         assert tuple(reader.fieldnames) == rt.TRIAL_COLUMNS
@@ -512,8 +552,12 @@ def test_main_fixed_start_and_filmstrip_flags(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "argv", [
         "run_trials", "--trials", "1", "--smoke-levels", "0", "--methods", "visual",
         "--fixed-start", "--no-arrays", "--filmstrips", "--steps", "7", "--workers", "1",
+        "--furniture-count", "9", "--aisle-width", "1.0",
         "--output-dir", str(out_dir)])
     rt.main()
     (opt,) = seen
     assert not opt.random_start and not opt.arrays
     assert opt.camera_dir == out_dir / "camera" / opt.run_id
+    assert opt.layout_config == rt.LayoutConfig(furniture_count=9, aisle_width=1.0)
+    manifest = json.loads((out_dir / "manifest.json").read_text())
+    assert manifest["layouts"]["0"] == rt.random_layout(0, opt.layout_config).record()

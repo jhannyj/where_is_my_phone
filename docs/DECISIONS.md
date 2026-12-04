@@ -1138,7 +1138,7 @@ as a separate field, so both success rates can be reported.
   resting on the table is ignored; the classification table
   (`tests/test_trial_logging.py`).
 
-## D-027 Test environments: procedurally randomized room layouts ⏳ (decided 2026-12-03, not implemented)
+## D-027 Test environments: procedurally randomized room layouts (decided 2026-12-03)
 
 **Context:** every demo, test and experiment uses one sparse living room
 (couch, coffee table, TV shelf + TV, two bookshelves, floor lamp; about half
@@ -1157,10 +1157,58 @@ to work with, so the comparison mostly measures one hiding spot.
 current pieces plus new ones (e.g. armchairs, side tables, dining table and
 chairs, kitchen counter, a partition wall with a doorway). Keep the current
 room as a fixed reference layout. Sample the phone over all reachable
-surfaces. Done **after** the D-023 to D-026 work, then re-run the full test
-suite, update scene-specific tests, and redo the D-024 smoke calibration on
-the new scenes. Scene building is Akua's area per the proposal: keep her in
-the loop.
+surfaces. Scene building is Akua's area per the proposal.
+
+**Implementation (agent 6, 2026-12-04).** The batch runner defaults to a
+random layout per trial seed. `--layout reference` keeps the original room
+and paired coffee-table poses. `--surface any`, `floor` or `furniture`
+selects reachable-pose sampling in either mode. Standalone fetch demos
+default to the reference room and keep the original `--phone X Y YAW`
+override there. Use `--layout random --seed SEED --random-start` to replay
+the room, phone and start of a random-layout batch trial from its seed.
+
+- **Furniture and free space.** Three anchors (couch, coffee table,
+  bookshelf) and, by default, three items drawn from the remaining
+  catalogue (TV shelf, floor lamp, side table, dining table, armchair).
+  Cardinal headings and conservative model footprints keep each object
+  inside the room. `--furniture-count` sets the total, with model repeats
+  after all catalogue types are in use. `--aisle-width` sets the gap
+  between furniture footprints (default 1.2 m). The generator reserves
+  1.2 m at the walls and space for the legacy fixed start. Narrower aisles
+  can limit what the robot can reach, so the placement check still requires
+  a navigable route to the inspection and grasp poses. Narrow doorways and
+  partitioned rooms are future variants.
+- **Physical support and reach.** Choose a horizontal support box first,
+  then a continuous position and yaw. The full phone footprint fits on the
+  support. Reject placements under furniture, inside geometry, near the
+  start, or without clearance above the phone for inspection. The existing
+  base planner, wrist-inspection IK, grasp filtering and pre-grasp planning
+  must find a route, a feasible inspection and a reachable top-down grasp
+  for the known pose. The bounded search may reject some reachable poses.
+  This check uses modeled geometry and the true pose before the trial. It
+  does not use camera or audio data, and a feasible pose can still fail in a
+  real trial because the robot has to find, estimate and lift the phone.
+  Support-first sampling avoids treating the floor's area as the sampling
+  weight. The floor is consequently one support among several.
+- **Paired geometry and calibration.** The same room description is used
+  in planning, both RGB-D cameras, grasp filtering, simulation and NBV.
+  NBV cells and viewpoints are regenerated per layout and paired jobs
+  reuse the same geometry cache. Layout ID, placements and actual start
+  and phone pose are recorded. The runner checks the logged trial identity
+  across methods and smoke levels. The D-024/D-030 sensor models continue
+  to use the reference calibration. Changing room geometry does not trigger
+  per-layout recalibration. Recalibrate in the reference room after sensor,
+  phone, or smoke-model changes.
+
+**Review runs (2026-12-04).** The eight runs in
+`outputs/trials/phase6_verified/` used two seeds (TV shelf and floor), both
+methods, and smoke levels 0 and 0.9. All eight logged matching layout,
+start, phone pose, and threshold within each seed. All four clear-air
+runs and one heavy-smoke run completed collision-free lifts. The other
+three reached a search stopping condition without detecting the phone.
+The separate `outputs/trials/phase6_reference_check/` reproduced the
+Phase 5 pilot setup for seed 0. Both clear-air replays are under
+`outputs/trials/phase6_review/`.
 
 **Revisit if:** randomized layouts make too many trials unsolvable (e.g.
 phone unreachable); then constrain the generator rather than drop it.
@@ -1911,8 +1959,7 @@ with different flags plus a pandas cut of `trials.csv`.
   belief update for partial sightings (D-024 options). *(c) and (d) are
   now the default (D-030, 2026-12-04); per-threshold and per-surface fits
   remain.* Report detection rate, looks and time to detection per smoke
-  level. Re-run
-  `python -m wimp.calibrate_detection` on each D-027 layout first.
+  level using the shared reference calibration.
 - **E-18 Calibrate in one room, test in others (D-024, D-030, D-027)** —
   *only with extra time*. Calibrate the detection model in the reference
   room only and run the randomized layouts without re-calibrating, to check
