@@ -20,6 +20,11 @@ from pydrake.all import (
 
 from wimp import scene
 from wimp.adding_noise.blur import RgbdBlurConfig, blur_color, blur_depth
+from wimp.search_voxel_map import SearchView
+from wimp.voxel_map_functions import (
+    robot_collision_geometries,
+    robot_geometry_poses,
+)
 from wimp.NBV_Selection import (
     CAM_HEIGHT,
     CAM_OFFSET_XY,
@@ -142,6 +147,15 @@ class VirtualZedRedPixelDetector:
             self.camera.query_object_input_port(),
         )
 
+        # Robot collision shapes, to remove the robot's own body (the stowed
+        # gripper is in view) from depth used for the search map (D-023).
+        self.robot_geometries = robot_collision_geometries(
+            plant,
+            [body for instance in scene.robot_instances(plant)
+             for body in plant.GetBodyIndices(instance)],
+            scene_graph,
+        )
+
         self.diagram = builder.Build()
         self.context = self.diagram.CreateDefaultContext()
         self.plant = plant
@@ -214,6 +228,24 @@ class VirtualZedRedPixelDetector:
         )
         X_WCamera = X_WChassis @ self.X_ChassisCamera
         return color, depth, X_WCamera
+
+    def look(self, q_base: np.ndarray, q_arm: np.ndarray) -> SearchView:
+        """Render one RGB-D frame: red-pixel detection plus the depth image
+        and robot pose needed to update the search voxel map (D-023)."""
+        color, depth, X_WCamera = self._capture(q_base, q_arm, include_depth=True)
+        red_pixels = count_red_pixels(np.asarray(color))
+        depth = np.asarray(depth, dtype=float)
+        if depth.ndim == 3 and depth.shape[2] == 1:
+            depth = depth[:, :, 0]
+        body_poses = self.plant.get_body_poses_output_port().Eval(self.plant_context)
+        return SearchView(
+            found=red_pixels >= self.minimum_red_pixels,
+            red_pixels=red_pixels,
+            depth=depth,
+            X_WC=X_WCamera,
+            info=self.info,
+            robot_geometry_poses=robot_geometry_poses(body_poses, self.robot_geometries),
+        )
 
     def detects_phone(self, q_base: np.ndarray, q_arm: np.ndarray) -> tuple[bool, int]:
         """Return whether this frame passes the run's threshold and its red count."""

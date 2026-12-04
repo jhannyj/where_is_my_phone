@@ -54,8 +54,9 @@ useful data as possible, show it several ways, then trim to what is
 presented.
 
 Simplifications so far: the robot knows its own pose exactly (no vSLAM;
-D-010), and it plans against the full known scene, not the voxel map
-(OPEN-1). Smoke is modeled as image blur (E-9).
+D-010), and it plans base and arm motion against the full known scene, not
+the voxel map (OPEN-1; the voxel map built during search is used only for
+viewpoint occlusion, D-023). Smoke is modeled as image blur (E-9).
 
 Status 2026-12-03: `wimp.adding_noise.run_trials` runs paired 50-trial
 comparisons over blur conditions; no results committed yet. The "fraction of
@@ -91,8 +92,11 @@ the fact and need their authors to confirm.
   `perception/` (red-pixel detector `zed_detector.py`, wrist RGB-D
   `wrist_camera.py` / `inspection.py`, TDOA `audio_sensor.py` /
   `audio_belief.py`). `NBV_Selection.py` + `grid_collisions.py` (belief grid
-  and viewpoint selection), `voxel_map_*.py` (voxel map, not yet used by the
-  pipelines). `visual_fetch.py` (method A), `audio_visual_fetch.py`
+  and viewpoint selection), `search_voxel_map.py` (free/occupied/unknown map
+  built from the search camera's depth at every viewpoint in both pipelines;
+  gives viewpoint selection its occlusion and the belief update its observed
+  visibility, D-023) on top of `voxel_map_*.py` (voxel map core; base and arm
+  planning do not use it). `visual_fetch.py` (method A), `audio_visual_fetch.py`
   (method B), `audio_fetch.py` (audio-only demo). `adding_noise/`
   (`blur.py` smoke proxy, `run_trials.py` experiment runner; each run prints
   a `TRIAL_METRICS {json}` line). Replays and outputs go to `outputs/`

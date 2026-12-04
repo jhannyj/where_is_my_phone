@@ -3,14 +3,24 @@ Probabilistic object search with next-best-view (NBV) selection.
 
 The viewpoint filter uses the same Drake collision model and stowed robot
 configuration as the navigation planner. See wimp.planning.planning_scene.
+
+Occlusion (D-023): P[v, c] = (frustum x range falloff x MAX_DETECT x smoke)
+x expected ray transmission through the voxel map built during search
+(wimp/search_voxel_map.py). The first factor does not depend on the map and
+is cached on disk (load_or_build_nbv); the transmission is computed online,
+only for the viewpoints that can still win (select_next_viewpoint). After a
+miss, only cells the actual depth image reached lose belief
+(observed_visibility, update_after_observed_miss).
 """
 
 from functools import lru_cache
+import hashlib
 import os
 import tempfile
 import numpy as np
 from wimp.grid_collisions import generate_top_surface_grid
 from wimp.planning.planning_scene import PlanningScene
+from wimp.search_voxel_map import cells_reached_by_depth
 
 ROOM = (-5.0, 5.0, -5.0, 5.0)        # x_min, x_max, y_min, y_max
 VIEW_SPACING = 0.5                   # m between candidate viewpoints
@@ -93,13 +103,37 @@ def camera_frames(viewpoints):
     return pos, fwd, right, up
 
 
-def occluded(cam_pos, cells):
-    """(V, C) bool: True if the line from camera to cell hits furniture."""
-    return np.zeros((len(cam_pos), len(cells)), dtype=bool)
+def occluded(cam_pos, cells, voxel_map=None):
+    """(V, C) bool: True if the line from camera to cell hits an occupied
+    voxel of the search map (D-023). Without a map nothing is known to be
+    occupied, so nothing is occluded."""
+    cam_pos = np.asarray(cam_pos, dtype=float).reshape((-1, 3))
+    cells = np.asarray(cells, dtype=float).reshape((-1, 3))
+    if voxel_map is None:
+        return np.zeros((len(cam_pos), len(cells)), dtype=bool)
+    return np.array([voxel_map.occluded(p, cells) for p in cam_pos],
+                    dtype=bool).reshape((len(cam_pos), len(cells)))
 
 
-def visibility_matrix(viewpoints, cells, smoke=SMOKE):
-    """Return (V, C) detection probability matrix P[v, c]."""
+def expected_transmission(cam_pos, cells, voxel_map=None):
+    """(V, C) expected probability that the ray camera -> cell gets through
+    the search map: occupied voxels block, free ones pass, each unknown voxel
+    passes with probability UNKNOWN_PASS_PROB (D-023). 1 without a map."""
+    cam_pos = np.asarray(cam_pos, dtype=float).reshape((-1, 3))
+    cells = np.asarray(cells, dtype=float).reshape((-1, 3))
+    if voxel_map is None:
+        return np.ones((len(cam_pos), len(cells)))
+    return np.array([voxel_map.expected_transmission(p, cells) for p in cam_pos]
+                    ).reshape((len(cam_pos), len(cells)))
+
+
+def visibility_matrix(viewpoints, cells, smoke=SMOKE, voxel_map=None):
+    """Return (V, C) detection probability matrix P[v, c].
+
+    P = in frustum x range falloff x MAX_DETECT x smoke, times the expected
+    ray transmission through ``voxel_map`` (D-023) when a map is given.
+    Without a map this is the map-independent part that is cached on disk.
+    """
     viewpoints = np.asarray(viewpoints, dtype=float).reshape((-1, 3))
     cells = np.asarray(cells, dtype=float).reshape((-1, 3))
     pos, fwd, right, up = camera_frames(viewpoints)
@@ -115,8 +149,13 @@ def visibility_matrix(viewpoints, cells, smoke=SMOKE):
         )
     rng_m = np.linalg.norm(d, axis=2)
     p_range = np.clip((ZERO_RANGE - rng_m) / (ZERO_RANGE - FULL_RANGE), 0, 1)
-    visible = in_view & ~occluded(pos, cells)
-    return visible * p_range * MAX_DETECT * smoke
+    P = in_view * p_range * MAX_DETECT * smoke
+    if voxel_map is not None:
+        for v in range(len(viewpoints)):
+            cols = np.flatnonzero(P[v] > 0)
+            if len(cols):
+                P[v, cols] *= voxel_map.expected_transmission(pos[v], cells[cols])
+    return P
 
 
 def travel_time(pose, viewpoints):
@@ -133,18 +172,80 @@ def travel_time(pose, viewpoints):
     return dist / V_MAX + best_turn / W_MAX
 
 
-def select_next_viewpoint(b, P, pose, viewpoints, banned=()):
-    """Select the viewpoint maximizing (belief covered) / (travel + look time)."""
-    chance = P @ b
-    score = chance / (travel_time(pose, viewpoints) + LOOK_TIME)
-    score[list(banned)] = -np.inf
-    best = int(np.argmax(score))
-    return best, float(chance[best])
+def select_next_viewpoint(b, P, pose, viewpoints, banned=(), voxel_map=None,
+                          cells=None, stats=None):
+    """Select the viewpoint maximizing (belief covered) / (travel + look time).
+
+    Without ``voxel_map``, ``P`` is the full detection matrix. With a map
+    (D-023), ``P`` is the map-independent part (frustum x range x MAX_DETECT
+    x smoke) and each viewpoint's chance is
+    sum_c P[v, c] * transmission(v, c) * b[c]. Transmission is at most 1, so
+    P @ b bounds every viewpoint's score from above; viewpoints are evaluated
+    best bound first and the search stops once no remaining bound can beat
+    the best exact score. The result is the exact argmax, but the ray
+    marching is done for only a few viewpoints instead of all of them.
+    ``stats`` (a dict), if given, receives the number of evaluated views.
+    """
+    # float32 P (the disk cache) times a float32 copy of b avoids a float64
+    # copy of the whole matrix on every call.
+    bound = np.asarray(P @ np.asarray(b).astype(P.dtype, copy=False), dtype=float)
+    time = travel_time(pose, viewpoints) + LOOK_TIME
+    if voxel_map is None:
+        score = bound / time
+        score[list(banned)] = -np.inf
+        best = int(np.argmax(score))
+        return best, float(bound[best])
+
+    if cells is None:
+        raise ValueError("cells are needed to ray-cast against the voxel map")
+    cells = np.asarray(cells, dtype=float)
+    upper = bound / time
+    upper[list(banned)] = -np.inf
+    order = np.argsort(-upper, kind="stable")
+    best, best_score, best_chance = int(order[0]), -np.inf, 0.0
+    weights = np.asarray(b, dtype=float)
+    evaluated = 0
+    for v in order:
+        if upper[v] <= best_score or not np.isfinite(upper[v]) or upper[v] <= 0:
+            break
+        cols = np.flatnonzero((P[v] > 0) & (weights > 0))
+        cam_pos = camera_frames(viewpoints[v])[0][0]
+        trans = voxel_map.expected_transmission(cam_pos, cells[cols])
+        chance = float(np.sum(P[v, cols] * trans * weights[cols]))
+        evaluated += 1
+        if chance / time[v] > best_score:
+            best, best_score, best_chance = int(v), chance / time[v], chance
+    if stats is not None:
+        stats["evaluated_views"] = evaluated
+    return best, best_chance
 
 
 def update_after_miss(b, P, v):
     """Bayesian belief update after looking from viewpoint v and seeing nothing."""
     posterior = b * (1.0 - P[v])
+    total = posterior.sum()
+    if total <= 0:
+        raise ValueError("A miss eliminated all remaining belief")
+    return posterior / total
+
+
+def observed_visibility(pose, cells, view, smoke=SMOKE):
+    """(C,) detection probability of the view actually taken (D-023).
+
+    Frustum x range falloff x MAX_DETECT x smoke at the actual pose, but only
+    for cells the rendered depth image reached (the ray through the cell's
+    pixel did not stop in front of it). A cell hidden behind furniture gets 0,
+    so a miss never crosses it off.
+    """
+    cells = np.asarray(cells, dtype=float).reshape((-1, 3))
+    p_frustum = visibility_matrix(np.asarray(pose, float)[None, :], cells, smoke)[0]
+    reached = cells_reached_by_depth(view.depth, view.X_WC, view.info, cells)
+    return p_frustum * reached
+
+
+def update_after_observed_miss(b, p_seen):
+    """Bayesian belief update after a miss, with p_seen = observed_visibility."""
+    posterior = b * (1.0 - np.asarray(p_seen, dtype=float))
     total = posterior.sum()
     if total <= 0:
         raise ValueError("A miss eliminated all remaining belief")
@@ -171,15 +272,73 @@ def red_mask(rgb_image, min_red=80, dominance_ratio=1.5):
         & (r > dominance_ratio * b)
     )
 
+# Bump when the meaning or layout of the cached arrays changes. Format 2
+# (D-023): P holds only the map-independent part; occlusion is applied
+# online from the voxel map.
+NBV_CACHE_FORMAT = 2
+
+
+def _nbv_cache_inputs():
+    """Files whose contents determine cells, viewpoints and the cached P."""
+    from wimp import scene
+
+    root = scene.REPO_ROOT
+    files = [
+        os.path.abspath(__file__),
+        os.path.join(root, "wimp", "grid_collisions.py"),
+        os.path.join(root, "wimp", "planning", "planning_scene.py"),
+        os.path.join(root, "wimp", "scene.py"),
+    ]
+    for folder in ("living_room_scene", "models"):
+        for name in sorted(os.listdir(os.path.join(root, folder))):
+            if name.endswith((".sdf", ".yaml", ".urdf", ".obj")):
+                files.append(os.path.join(root, folder, name))
+    return files
+
+
+def nbv_cache_key() -> str:
+    """Hash of everything the cached (cells, viewpoints, P) depend on.
+
+    Any edit to NBV_Selection.py (camera model, ranges, MAX_DETECT, SMOKE,
+    viewpoint grid, ...), the surface-cell generator, the collision model or
+    the scene files changes the key, so a stale cache is rebuilt instead of
+    silently used.
+    """
+    h = hashlib.sha256(f"nbv-cache-format-{NBV_CACHE_FORMAT}".encode())
+    for path in _nbv_cache_inputs():
+        h.update(os.path.basename(path).encode())
+        with open(path, "rb") as f:
+            h.update(f.read())
+    return h.hexdigest()
+
+
+def _visibility_matrix_chunked(viewpoints, cells, chunk=64):
+    """Map-independent P for many viewpoints without a huge (V, C, 3) array."""
+    P = np.zeros((len(viewpoints), len(cells)), dtype=np.float32)
+    for start in range(0, len(viewpoints), chunk):
+        P[start:start + chunk] = visibility_matrix(viewpoints[start:start + chunk], cells)
+    return P
+
+
 def load_or_build_nbv(cache_path: str):
-    """Load precomputed (cells, viewpoints, P) from disk, or compute and cache."""
+    """Load precomputed (cells, viewpoints, P) from disk, or compute and cache.
+
+    P is the map-independent part of the detection matrix (frustum x range
+    x MAX_DETECT x SMOKE); occlusion comes from the search voxel map at run
+    time (D-023). The file stores nbv_cache_key(); a cache written by other
+    code or for another scene is rebuilt, never used.
+    """
+    key = nbv_cache_key()
     if os.path.exists(cache_path):
-        data = np.load(cache_path)
-        return data["cells"], data["viewpoints"], data["P"]
+        with np.load(cache_path) as data:
+            stored = str(data["key"]) if "key" in data.files else None
+            if stored == key:
+                return data["cells"], data["viewpoints"], data["P"]
+        print(f"NBV cache {cache_path} is stale (model or scene changed); rebuilding.")
 
     cells = make_cells()
     viewpoints = make_viewpoints()
-    P = visibility_matrix(viewpoints, cells)
+    P = _visibility_matrix_chunked(viewpoints, cells)
     seen = P.max(axis=0) > 0
     cells, P = cells[seen], P[:, seen].astype(np.float32)
 
@@ -187,12 +346,13 @@ def load_or_build_nbv(cache_path: str):
     # Atomic write so parallel workers don't read a half-written file
     fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(cache_path), suffix=".npz")
     os.close(fd)
-    np.savez(tmp_path, cells=cells, viewpoints=viewpoints, P=P)
+    np.savez(tmp_path, cells=cells, viewpoints=viewpoints, P=P, key=np.array(key))
     os.replace(tmp_path, cache_path)
     return cells, viewpoints, P
 
 def main(max_steps=60):
     from wimp.perception.zed_detector import VirtualZedRedPixelDetector
+    from wimp.search_voxel_map import SearchVoxelMap
 
     cells = make_cells()
     viewpoints = make_viewpoints()
@@ -201,7 +361,7 @@ def main(max_steps=60):
     if not len(viewpoints):
         raise RuntimeError("No collision-free viewpoints were found")
 
-    P = visibility_matrix(viewpoints, cells)
+    P = _visibility_matrix_chunked(viewpoints, cells)
     seen = P.max(axis=0) > 0
     cells, P = cells[seen], P[:, seen]
     if not len(cells):
@@ -212,22 +372,30 @@ def main(max_steps=60):
     pose = _planning_scene().default_base_q()
     detector = VirtualZedRedPixelDetector(seed=0)
     q_arm = detector.q_template[detector.robot_indices.arm_q]
+    search_map = SearchVoxelMap()
+    visited = set()
 
     for step in range(max_steps):
-        v, chance = select_next_viewpoint(b, P, pose, viewpoints)
+        # Visited views are banned: with observed visibility, cells inside the
+        # planning frustum but outside the rendered image keep their belief,
+        # so the view just taken could otherwise win again (travel time 0).
+        v, chance = select_next_viewpoint(
+            b, P, pose, viewpoints, banned=visited, voxel_map=search_map, cells=cells)
         if chance < 1e-6:
             print("No viewpoint covers any remaining belief.")
             break
+        visited.add(v)
         pose = viewpoints[v]
-        found, red_pixels = detector.detects_phone(pose, q_arm)
+        view = detector.look(pose, q_arm)
+        search_map.integrate_view(view)
         print(
             f"step {step:2d}: view {pose.round(2)}  "
-            f"covers {chance:.3f}  red_pixels={red_pixels}  found={found}"
+            f"covers {chance:.3f}  red_pixels={view.red_pixels}  found={view.found}"
         )
-        if found:
+        if view.found:
             print("Found it.")
             break
-        b = update_after_miss(b, P, v)
+        b = update_after_observed_miss(b, observed_visibility(pose, cells, view))
 
 
 if __name__ == "__main__":

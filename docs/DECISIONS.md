@@ -480,15 +480,16 @@ Audio-visual additionally splits the room into 2 × 2 sectors and searches the
 sector with the most belief mass first ("grid-first"), switching once a
 sector is cleared.
 
-**Known simplifications (stand-ins):** `occluded()` returns "nothing
-occluded", so the planning model assumes furniture never blocks the view (the
-rendered image used for detection does include occlusion, D-016). The
-`SMOKE` factor in `P` is fixed at 1.0 and is not linked to the blur level
-used for smoke (E-9).
+**Known simplifications (stand-ins):** until D-023, `occluded()` returned
+"nothing occluded", so the planning model assumed furniture never blocks the
+view. **Updated by D-023:** `P` is now multiplied by the expected ray
+transmission through a voxel map built during search, and a miss only lowers
+the belief of cells the depth image actually reached. The `SMOKE` factor in
+`P` is fixed at 1.0 and is not linked to the blur level used for smoke (E-9).
 
 **Revisit if:** the planner keeps choosing views that turn out to be blocked
-(implement `occluded()` with ray casts), or search time is dominated by
-back-and-forth travel (add lookahead).
+(done: D-023), or search time is dominated by back-and-forth travel (add
+lookahead).
 
 ## D-021 Audio sensor model: 4-microphone TDOA ✅
 
@@ -515,7 +516,7 @@ small outlier floor). The true phone position is only accessible through
 noise levels turn out to make audio nearly perfect or useless (sweep them in
 E-11).
 
-## D-022 Base motion: car-like Reeds–Shepp planner is the default ✅
+## D-022 Base motion: car-like Reeds–Shepp planner is the default (default superseded by D-028)
 
 **Author (git):** crystalmelon. **Code:** `wimp/planning/car_base_planner.py`,
 `wimp/planning/reeds_shepp.py`.
@@ -531,6 +532,254 @@ switches back to D-015's planner. D-015 is still valid as the alternative.
 
 **Revisit if:** the car planner fails in tight spots that the skid-steer
 planner handles, or time-to-grasp differs a lot between the two (E-7).
+
+---
+
+## D-023 Occlusion in viewpoint selection: voxel map built during search ✅ (decided and implemented 2026-12-03)
+
+**Context (before D-023):** `occluded()` in `wimp/NBV_Selection.py` was a
+stub ("nothing is ever blocked"). The voxel map code existed but no search
+pipeline built or used it. The proposal's method A promises viewpoint selection from a voxel map
+(free / occupied / unknown).
+
+| Option | Pros | Cons |
+|---|---|---|
+| **Voxel map built from depth at each viewpoint; ray-cast camera → cell through it** | Delivers the proposal's method A; no privileged map in search; enables a voxel-based "explored" metric | Most work; occlusion must be recomputed as the map grows |
+| Ray-cast against the known scene geometry | Simple, exact, cached once | Privileged map; proposal's voxel-map viewpoint selection not delivered |
+| Rendered depth image per candidate viewpoint | Matches the detector exactly | Thousands of renders; still uses the true scene |
+
+**Decision (Jhanny):** build and update the voxel map from the search
+camera's depth at every visited viewpoint, in both methods, and use it for
+occlusion when scoring viewpoints. Base and arm planning stay on the known
+map for now, as a stated simplification (OPEN-1). Implemented by its own
+step after the test suite exists, so the voxel code is covered by tests
+first.
+
+**Unknown voxels (Jhanny, 2026-12-03):** expected visibility for planning,
+observed visibility for the update. When scoring views, each unknown voxel
+on the ray lets it through with some probability (exploration is rewarded);
+occupied voxels block. After a miss, only cells the actual depth image
+reached count as looked at, so a cell hidden behind furniture is never
+crossed off. Rejected: unknown always blocks (every view looks useless at
+the start) and unknown always free (a miss can cross off hidden cells).
+
+**Revisit if:** recomputing occlusion makes search too slow, or the map's
+resolution makes thin furniture look see-through.
+
+**Implementation (2026-12-03).** Code: `wimp/search_voxel_map.py` (new),
+`wimp/NBV_Selection.py`, `wimp/perception/zed_detector.py` (`look()`),
+`wimp/visual_fetch.py`, `wimp/audio_visual_fetch.py`. Tests:
+`tests/test_search_voxel_map.py`, `tests/test_search_pipelines.py`,
+`tests/test_nbv_selection.py`.
+
+- **Map update (both methods).** At every visited viewpoint the pipeline
+  renders the D-016 search camera once (`detector.look()`: red-pixel count,
+  depth image, camera pose, robot body poses) and calls
+  `SearchVoxelMap.integrate_view()`. Depth pixels become world points; points
+  inside the robot's own collision geometry are dropped (the camera sees the
+  arm and base); the team's `VoxelMap.integrate_rays` carves free voxels
+  along each camera → point ray and marks the endpoint voxel occupied
+  (occupied wins over free, as before). A dense unknown / free / occupied
+  grid over the room is kept in sync for fast ray marching.
+- **Planning, expected visibility.** `P[v, c] = (frustum × range falloff ×
+  MAX_DETECT × SMOKE, the unchanged D-020 model) × T(v, c)`, where `T = 0` if
+  an occupied voxel lies on the ray from the camera to the point just above
+  cell `c`, otherwise `UNKNOWN_PASS_PROB ^ (unknown ray length / voxel
+  size)`; free voxels pass. The map-independent part is still cached on
+  disk; `T` is computed online. Because `T ≤ 1`, the cached score
+  `P0 @ b / time` is an upper bound, so `select_next_viewpoint` evaluates
+  views in decreasing-bound order and stops once the best exact score beats
+  the next bound. This gives the exact argmax while ray-casting only a few
+  views per step (measured over 10 steps: 1–97 of the 2,334 views, 0.06–1.5 s;
+  0.13–0.25 s per step on average in the fetch runs), instead of all 2,334
+  (about 20 s per step).
+- **Belief update after a miss, observed visibility.** `p_seen(c) =
+  (frustum × range falloff × MAX_DETECT × SMOKE at the pose actually
+  reached) × [the rendered depth reached c]`. "Reached" means `c` projects
+  into the rendered image and the depth at its pixel is at least the cell's
+  depth minus `OBSERVED_DEPTH_TOL`. Then `b ← b (1 − p_seen)`, normalised.
+  A cell hidden behind furniture gets `p_seen = 0`, so a miss never lowers
+  its belief (unit-tested).
+- **Method B** keeps its audio update unchanged (TDOA likelihood at the
+  start of each step). **Method A** imports no audio code (tested).
+- **NBV cache is versioned.** `outputs/nbv_cache.npz` stores a hash of the
+  NBV model code, the planning-scene code and the scene/model files. A
+  cache without that key, or with another one, is rebuilt (about 10 s), not
+  used.
+- **Bugs fixed on the way:** `VoxelMap.integrate_rays` dropped every free
+  voxel that shared *any* index with the camera or endpoint voxel (`np.all`
+  where `np.any` was meant), so axis-aligned rays carved almost nothing;
+  `voxel_map_generation.build()` was missing the renderer name and could not
+  self-mask the iiwa's mesh links (now bounded by their convex hull's box).
+
+**Provisional choices made while implementing (need team confirmation).**
+The first five are named constants at the top of
+`wimp/search_voxel_map.py`; the last two are in `integrate_view()` /
+`cells_reached_by_depth()`.
+
+| Choice | Value now | Why | Alternatives |
+|---|---|---|---|
+| `UNKNOWN_PASS_PROB` | 0.98 per 0.1 m of unknown ray (mean free path ≈ 5 m) | In a furnished room a ray through unseen space usually travels metres before it hits something; 5 m is also the camera range. Unknown space costs a cell at 2 m about ⅓ of its value, at 4 m about ½, so seen-free space is preferred but unexplored areas stay attractive | 0.9 (strongly prefer known-free space); 1.0 (unknown = free, optimistic); estimate it online from how often rays through unknown space got through |
+| `SEARCH_VOXEL_SIZE` | 0.10 m | Same spacing as the belief cells (D-019); 0.2–0.4 s per map update | 0.05 m (thin furniture more exact, ~2× slower rays, 8× memory); 0.20 m (faster, furniture edges inflated) |
+| `RAY_TARGET_LIFT` | rays aim one voxel (0.1 m) above the cell | The cell's own support (floor, table top) is occupied in the map, so a ray ending at the cell would always be blocked | stop the ray one voxel early; ignore the target's own voxel |
+| `OBSERVED_DEPTH_TOL` | 0.10 m | Depth change across one pixel on a floor seen at a grazing angle (~8 cm at 4 m) plus the 1.5 cm phone | range-dependent tolerance; require a fraction of the phone footprint's pixels to be reached |
+| `SEARCH_MIN_HITS` | 1 return makes a voxel occupied | Rendered depth is noise-free and most voxels are seen once or twice per search; with 2, furniture seen once would look see-through | 2 (VoxelMap's default, robust to blur outliers) |
+| Self-masking | drop depth points inside the robot's collision geometry (mesh links → convex-hull box, conservative) | Without it the robot's own arm occludes part of every view | crop a fixed image region; render a robot-free depth image |
+| Beyond-range pixels (`inf`) | not carved as free; count as "reached" | No return means no evidence of free space; the planning model's range is the same 5 m | carve free space up to the 5 m range |
+
+**Measured (2026-12-03, phone at (2.85, −0.3), yaw 20°, default steps,
+car planner, 1500 s timeout per trial, 3 trials in parallel in Docker on
+Jhanny's Intel Mac; wall times are rough because other runs shared the
+machine).**
+
+| | Before D-023 | After D-023 |
+|---|---|---|
+| Vision-only, 10 seeds: detected | 0 / 10 (all 30 views used) | **10 / 10** (22–24 views) |
+| Vision-only: success (lift) | 0 / 10 | 3 / 10 (time-to-grasp 84.5, 90.7, 114.5 s) |
+| Vision-only: wall time per trial | 15–18 s (search only, then gave up) | 59–121 s for the 7 that finished; 3 hit the 1500 s timeout |
+| Audio-visual, 5 seeds: detected | 3 / 5 | **5 / 5** (5–11 views, mean 7.4) |
+| Audio-visual: success (lift) | 2 / 5 (43.4, 53.8 s; mean 48.6 s) | 4 / 5 (46.3, 65.6, 71.7, 84.3 s; mean 67.0 s) |
+| Audio-visual: wall time per trial | 34–52 s for 3; 2 hit the timeout | 60–89 s for 4; 1 hit the timeout |
+| D-023 cost per trial (map updates + view selection) | none | vision-only 4.9–10.0 s + 2.8–5.9 s; audio-visual 2.0–2.9 s + 0.8–3.9 s |
+
+Every remaining failure happens **after** the phone is detected, in parts
+D-023 does not touch. Three vision-only runs and one audio-visual run hang in
+Phase 2 car-planner inspection or parking planning (K-3). Four vision-only
+runs detect at a pose with yaw −14.37 rad (unwrapped) and then miss the
+grasp by about 1 m (likely K-2: the yaw jump into the parking pose).
+Before D-023, the two audio-visual timeouts were in the search phase
+(`step_toward`). The vision-only search is deterministic apart from each
+seed's red-pixel threshold, so the 10 vision-only seeds follow the same
+path; this is 10 trials of one search, not 10 independent searches.
+Logs: the agent's scratchpad (`logs_before/`, `logs_after/`), not
+committed.
+
+Slow canaries (`tests/test_end_to_end.py`) after D-023: `audio_visual` and
+`visual_skid_steer` pass. `visual` (seed 27) hangs in Phase 2 (K-3).
+`audio_visual_other_pose` (seed 1, phone at (2.7, 0.2)) runs out of its 15
+steps: it sees the phone with 49–56 red pixels against a 58 px threshold
+from about 2.4 m and never gets closer. The detection model says
+P = 0.87–0.95 at that range (D-020 range falloff), but the red-pixel
+detector needs to be closer. On the last step, expected transmission
+turned a near tie (chance 0.862 for turning in place vs. 0.861 for
+driving 0.5 m closer, after unknown voxels on that ray) into a turn in
+place. Without occlusion the closer view would have won. Before D-023
+this run saw the phone with 85 px from (2.0, −1.5).
+
+**Known gaps found while implementing:**
+- The planning frustum is 90° wide (D-020), the rendered image only about
+  75°. Cells near the frustum's sides are never reached by the image, so
+  they keep their belief and keep attracting views (visited views are
+  banned, so this costs extra views, not loops). Not changed here, to keep
+  D-020's model; candidate fix: use the camera's real field of view.
+- Cells the search camera can never see (e.g. floor under furniture) now
+  keep their belief, while before they were crossed off by misses. Search
+  can spend views on them until the step limit.
+- With depth blur (the smoke proxy, E-9), blurred depth at object edges can
+  add occupied voxels in free space. That makes the planner more cautious,
+  never over-confident.
+
+## D-024 Smoke in the planner: detection range shortened, calibrated per blur level ⏳ (decided 2026-12-03, not implemented)
+
+**Context:** `SMOKE` in `NBV_Selection.py` is fixed at 1.0 and not linked to
+the blur used as the smoke proxy (E-9).
+
+| Option | Pros | Cons |
+|---|---|---|
+| **Shorten the full/zero-detection ranges per blur level, fitted to measured detector hit rate vs. distance** | Smoke hurts distant (few-pixel) detections most, so this changes which views are chosen; backed by our own measurements and a plot | Needs a calibration run per blur level |
+| Uniform multiplier per blur level (current `SMOKE` form) | Trivial | Scaling every score by the same factor never changes the best view; it only changes how much a miss lowers the belief |
+| Planner stays smoke-blind | Robot doesn't need to know smoke level | Planner over-trusts misses; gap stays open |
+
+**Decision (Jhanny):** calibrate. For each blur condition, measure the
+red-pixel detector's hit rate against distance, and fit the planner's
+detection-range parameters to it. Save the calibration data and plot.
+Assumes the robot knows the smoke level of the trial.
+
+**Revisit if:** detection also depends strongly on angle or on furniture
+colour; then fit a richer model.
+
+## D-025 "Fraction of room explored before detection" metric ⏳ (decided 2026-12-03, not implemented)
+
+| Option | Pros | Cons |
+|---|---|---|
+| **Share of belief surface cells covered by some visited view (in view, not occluded, within range) before detection** | Matches what the search reasons about (D-019); cheap | Counts surfaces, not room volume |
+| Share of room voxels no longer unknown | Literal proposal wording | Depends on voxel resolution; includes space the phone cannot be in |
+| Share of prior belief mass covered | Shows "searched where likely" | Favours audio-guided search by construction |
+
+**Decision (Jhanny):** headline = surface cells covered. Also log, for every
+trial: belief-weighted coverage, a per-viewpoint coverage curve, and the
+voxel known-fraction (once D-023 is in). More data now, trimmed for the
+presentation later.
+
+## D-026 Trial success requires no collision over the whole run ⏳ (decided 2026-12-03, not implemented)
+
+**Context:** success is currently "lifted ≥ 10 cm and phone within 3 cm of
+the pads"; collisions are not checked. The proposal says "without
+collision".
+
+| Option | Pros | Cons |
+|---|---|---|
+| **Any simulated robot–environment contact from start to lift fails the trial** (gripper–phone excluded) | Strictest reading of the proposal; nothing hidden | Contact physics may report brief grazes |
+| Only approach, grasp and lift phases count | Literal "lift without collision" | Hides navigation collisions |
+| Kinematic check with the planner's collision checker | Independent of contact physics | Misses anything the planner doesn't model |
+
+**Decision (Jhanny):** whole run. Log `collision_free`, the first colliding
+body pair and the phase as their own fields. Keep the old lift-only result
+as a separate field, so both success rates can be reported.
+
+## D-027 Test environments: procedurally randomized room layouts ⏳ (decided 2026-12-03, not implemented)
+
+**Context:** every demo, test and experiment uses one sparse living room
+(couch, coffee table, TV shelf + TV, two bookshelves, floor lamp; about half
+the room empty), and `run_trials.py` always hides the phone in a small area
+on the coffee table. Occlusion, the voxel map and audio guidance have little
+to work with, so the comparison mostly measures one hiding spot.
+
+| Option | Pros | Cons |
+|---|---|---|
+| **Procedurally randomized layouts from a furniture library, plus the current room as a fixed reference; phone on any reachable surface** | Shows the methods generalize; much more varied data; occlusion and audio matter | Most work; needs collision-free furniture placement and reachability checks |
+| 2–3 hand-designed layouts | Easy to explain and film | Less variety |
+| Enrich the one room | Least work | Results apply to one layout |
+| Only spread the phone over all surfaces | Minimal | Occlusion and audio still have little to work with |
+
+**Decision (Jhanny):** randomized layouts per seed, from a library of the
+current pieces plus new ones (e.g. armchairs, side tables, dining table and
+chairs, kitchen counter, a partition wall with a doorway). Keep the current
+room as a fixed reference layout. Sample the phone over all reachable
+surfaces. Done **after** the D-023 to D-026 work, then re-run the full test
+suite, update scene-specific tests, and redo the D-024 smoke calibration on
+the new scenes. Scene building is Akua's area per the proposal: keep her in
+the loop.
+
+**Revisit if:** randomized layouts make too many trials unsolvable (e.g.
+phone unreachable); then constrain the generator rather than drop it.
+
+---
+
+## D-028 Default base planner: skid-steer ⏳ (decided 2026-12-03, not implemented)
+
+**Context:** with the voxel map in (D-023), the car-like default (D-022)
+caused most failures: RRT with Reeds–Shepp edges can stall 8+ minutes when
+moving to the wrist-camera inspection pose (K-3). It also cannot turn in
+place, while NBV's `travel_time` assumes turning in place is cheap; the
+likely cause of the circling Jhanny saw (K-1).
+
+| Option | Pros | Cons |
+|---|---|---|
+| **Skid-steer (D-015) as the default everywhere** | Any heading from any spot; fast (0.5 s vs 8+ min on the stuck case); matches NBV's travel-time model | Stop–turn–go motion looks choppy and stops at every corner |
+| Car-like + time limit + skid-steer fallback | Keeps smooth motion | Circling probably remains; two behaviours mixed in one run |
+| Car-like everywhere, made complete (all Reeds–Shepp families) with NBV using car path cost | Most consistent car-like story | Most work and risk before data collection |
+
+**Decision (Jhanny):** skid-steer is the default for search and grasping.
+The car-like planner stays available (`--car` or similar) and is compared in
+E-12. D-022's author should be told the default changed.
+
+**Revisit if:** time-to-grasp is dominated by stop-and-turn timing (then
+smoother timing per E-7), or E-12 shows the car planner is competitive once
+fixed.
+
+**D-023 provisional parameters (Jhanny, 2026-12-03):** accepted as defaults
+for now; the main ones are swept in E-13.
 
 ---
 
@@ -588,6 +837,11 @@ and phone within 3 cm of the pads).
   depends on the chosen noise levels.
 - **E-12 Car vs. skid-steer base (D-022):** `--skid-steer` vs. default, for
   planning failures and time-to-grasp.
+- **E-13 Search voxel map parameters (D-023):** `UNKNOWN_PASS_PROB`
+  0.9 / 0.98 / 1.0, voxel size 0.05 / 0.1 / 0.2 m, and planning field of
+  view 90° vs. the camera's real ~75°. Also an "occlusion off" ablation
+  (`voxel_map=None` and the old miss update) to measure what D-023 adds.
+  Report detection rate, viewpoints and time to detection.
 
 ---
 
@@ -598,12 +852,41 @@ and phone within 3 cm of the pads).
   unknown space as free or as occupied); RRT-Connect against the voxel map,
   with replanning as the map grows. Jhanny expects A*.
   **Status 2026-12-03:** the voxel map exists (`wimp/voxel_map_generation.py`,
-  `wimp/voxel_map_functions.py`, plus `planning/conservative_base_map.py`),
-  but neither fetch pipeline uses it: base planning, viewpoint filtering and
-  arm planning all check collisions against the full known scene
+  `wimp/voxel_map_functions.py`, plus `planning/conservative_base_map.py`).
+  Since D-023 both fetch pipelines build a voxel map from the search camera's
+  depth (`wimp/search_voxel_map.py`), but use it **only for occlusion in
+  viewpoint scoring**: base planning, viewpoint collision filtering and arm
+  planning all still check collisions against the full known scene
   (`PlanningScene`). So the robot still has a privileged map, like D-010's
   privileged pose. Either wire the voxel map in, or record "known map" as a
   stated simplification. Also, the proposal's "fraction of room explored"
   metric needs a map of what has been seen; the voxel map could supply it.
 
 Resolved: OPEN-3 → D-020, OPEN-6 → D-019.
+
+---
+
+## Known issues (to fix later)
+
+- **K-1 Robot turns in circles a lot during search** (Jhanny, watching
+  `visual_fetch --seed 27` and `audio_visual_fetch --seed 1`, 2026-12-03).
+  Unverified hypothesis: NBV's `travel_time` assumes a skid-steer base that
+  turns in place cheaply, so it favours new headings at nearby positions. The
+  default car-like planner (D-022) cannot turn in place, so each "cheap"
+  heading change becomes a loop. Also possibly related: `reeds_shepp`
+  only tries 3 of the Reeds–Shepp path families, so it returns paths longer
+  than the shortest (found by the test suite; strict xfail in
+  `tests/test_reeds_shepp.py`). Check: compare with `--skid-steer`, and make
+  `travel_time` use the planner's real path cost.
+- **K-2 Very fast, unrealistic spinning near the end of the animation**
+  (same runs). Cause unknown, may be related to K-1. Candidates to check:
+  yaw rate not limited in some trajectory segment (time parameterization
+  only bounding translation speed), a yaw wrap-around (±π) in an
+  interpolated segment, or the jump between search and grasp phases.
+- **K-3 Car planner can run 8+ minutes** finding a wrist-camera inspection
+  pose (5000-iteration RRT, brute-force nearest neighbour, no time budget).
+  Several audio-visual runs hit the 900 s trial timeout this way (test suite
+  finding).
+- **K-4 `run_trials` workers share Meshcat port 7000**; parallel runs crash
+  and are logged as failed trials (test suite finding). Must be fixed before
+  data collection.

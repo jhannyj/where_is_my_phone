@@ -47,12 +47,12 @@ from wimp.perception.wrist_camera import (
     estimate_phone_pose_from_top_surface,
 )
 from wimp.NBV_Selection import (
-    make_cells,
-    make_viewpoints,
+    load_or_build_nbv,
+    observed_visibility,
     select_next_viewpoint,
-    visibility_matrix,
-    load_or_build_nbv
+    update_after_observed_miss,
 )
+from wimp.search_voxel_map import SearchVoxelMap
 
 PHONE_SIZE = (0.075, 0.15, 0.015)
 SPAWN_DROP_CLEARANCE = 0.004
@@ -173,13 +173,9 @@ def main():
         else CarBasePlanner(ps, turning_radius=args.radius)
     )
 
-    # Build NBV surface cells, viewpoints, and visibility matrix
-    # cells = make_cells()
-    # viewpoints = make_viewpoints()
-    # P = visibility_matrix(viewpoints, cells)
-    # seen = P.max(axis=0) > 0
-    # cells, P = cells[seen], P[:, seen]
-    # Load cached NBV surface cells, viewpoints, and visibility matrix (or build once)
+    # Load cached NBV surface cells, viewpoints, and the map-independent part
+    # of the detection matrix (or build once). Occlusion comes from the voxel
+    # map built during the search (D-023).
     nbv_cache = os.path.join(scene.REPO_ROOT, "outputs", "nbv_cache.npz")
     cells, viewpoints, P = load_or_build_nbv(nbv_cache)
     print(f"NBV setup: {len(cells)} visible surface cells, {len(viewpoints)} viewpoints")
@@ -232,6 +228,9 @@ def main():
     banned_views = set()
     found = False
     viewpoints_visited = 0
+    # Free / occupied / unknown map from the search camera's depth (D-023).
+    search_map = SearchVoxelMap()
+    t_map = t_select = 0.0
 
     # --- Phase 1: Purely Visual Grid-First NBV Search -----------------------
     grid_ids = assign_room_grids(cells, nx=2, ny=2)
@@ -283,7 +282,12 @@ def main():
         else:
             b_focus = b
 
-        v, chance = select_next_viewpoint(b_focus, P, q_base, viewpoints, banned=banned_views)
+        t0 = time.time()
+        v, chance = select_next_viewpoint(
+            b_focus, P, q_base, viewpoints, banned=banned_views,
+            voxel_map=search_map, cells=cells,
+        )
+        t_select += time.time() - t0
         if chance < 1e-4:
             if active_grid is not None:
                 print(f"Step {step:2d} (grid) : Grid {active_grid} cleared; switching grids.", flush=True)
@@ -302,13 +306,18 @@ def main():
         full_path.extend(plan.path[1:])
         q_base = plan.trajectory.value(plan.trajectory.end_time()).ravel()
 
-        # Visual detection check at actual continuous pose q_base
-        p_vis = visibility_matrix(q_base[None, :], cells)[0]
-        found, red_pixels = detector.detects_phone(q_base, q_arm_stow)
+        # Render the search camera at the actual pose q_base: red-pixel
+        # detection, and its depth updates the voxel map (D-023).
+        view = detector.look(q_base, q_arm_stow)
+        t0 = time.time()
+        search_map.integrate_view(view)
+        t_map += time.time() - t0
+        found, red_pixels = view.found, view.red_pixels
         viewpoints_visited += 1
         print(
             f"Step {step:2d} (look) : Grid {active_grid} | pose={np.round(q_base, 2)} | "
-            f"red_pixels={red_pixels} / {detector.minimum_red_pixels} | found={found}",
+            f"red_pixels={red_pixels} / {detector.minimum_red_pixels} | found={found} | "
+            f"map occ/free={search_map.counts()['occupied']}/{search_map.counts()['free']}",
             flush=True,
         )
         if found:
@@ -318,15 +327,20 @@ def main():
             )
             break
 
-        # Pure visual Bayesian miss update
-        b = b * (1.0 - p_vis)
-        b = b / b.sum()
+        # Pure visual Bayesian miss update with observed visibility: only
+        # cells the depth image actually reached count as looked at (D-023).
+        b = update_after_observed_miss(b, observed_visibility(q_base, cells, view))
 
         grid_steps += 1
         view_attempts[v] = view_attempts.get(v, 0) + 1
         if np.linalg.norm(q_base[:2] - goal_pose[:2]) < 0.3 or view_attempts[v] >= 2:
             banned_views.add(v)
 
+    print(
+        f"Search map: {search_map.n_views} views integrated in {t_map:.1f} s; "
+        f"viewpoint selection {t_select:.1f} s",
+        flush=True,
+    )
     if not found:
         raise SystemExit("Visual search did not detect the phone within max steps.")
 

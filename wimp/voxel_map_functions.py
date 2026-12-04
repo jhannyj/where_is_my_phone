@@ -11,12 +11,16 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from pydrake.all import AbstractValue, LeafSystem, PointCloud, RigidTransform
-from pydrake.geometry import Box, Capsule, Cylinder, Sphere
+from pydrake.geometry import Box, Capsule, Convex, Cylinder, Mesh, Sphere
 
 VOXEL_SIZE = 0.03
 MIN_HITS = 2
 MAP_PERIOD = 0.1
 SELF_MASK_MARGIN = 0.05
+# Rays per chunk in integrate_rays: bounds temporary arrays (about
+# RAY_CHUNK x ray length / half a voxel samples); 2048 keeps them to a few
+# MB and the per-chunk Python overhead low.
+RAY_CHUNK = 2048
 
 
 class RobotCollisionGeometry(NamedTuple):
@@ -25,6 +29,48 @@ class RobotCollisionGeometry(NamedTuple):
     body_index: int
     shape: object
     X_BG: RigidTransform
+
+
+_PACK_BITS = 21
+_PACK_OFFSET = 1 << (_PACK_BITS - 1)
+
+
+def _unique_rows(idx):
+    """np.unique(idx, axis=0) for (N, 3) int voxel indices, but fast.
+
+    Row-wise unique sorts a structured view and dominated map-update time
+    (~0.5 s per depth image); packing each index triple into one int64 sorts
+    plain integers instead. Falls back to the row-wise version for indices
+    beyond +-2^20 voxels.
+    """
+    idx = np.asarray(idx, dtype=np.int64).reshape((-1, 3))
+    if len(idx) == 0:
+        return idx
+    shifted = idx + _PACK_OFFSET
+    if shifted.min() < 0 or shifted.max() >= (1 << _PACK_BITS):
+        return np.unique(idx, axis=0)
+    codes = (shifted[:, 0] << (2 * _PACK_BITS)) | (shifted[:, 1] << _PACK_BITS) | shifted[:, 2]
+    codes = np.unique(codes)
+    mask = (1 << _PACK_BITS) - 1
+    return np.column_stack((
+        (codes >> (2 * _PACK_BITS)) & mask,
+        (codes >> _PACK_BITS) & mask,
+        codes & mask,
+    )) - _PACK_OFFSET
+
+
+def _rows_in(a, b):
+    """(len(a),) bool: is each index row of ``a`` also a row of ``b``?"""
+    a = np.asarray(a, dtype=np.int64).reshape((-1, 3))
+    b = np.asarray(b, dtype=np.int64).reshape((-1, 3))
+    if len(a) == 0 or len(b) == 0:
+        return np.zeros(len(a), dtype=bool)
+    both = np.vstack((a, b)) + _PACK_OFFSET
+    if both.min() < 0 or both.max() >= (1 << _PACK_BITS):
+        b_set = {tuple(k) for k in b.tolist()}
+        return np.array([tuple(k) in b_set for k in a.tolist()], dtype=bool)
+    codes = (both[:, 0] << (2 * _PACK_BITS)) | (both[:, 1] << _PACK_BITS) | both[:, 2]
+    return np.isin(codes[:len(a)], codes[len(a):])
 
 
 class VoxelMap:
@@ -51,7 +97,7 @@ class VoxelMap:
         pts_W = pts_W[np.isfinite(pts_W).all(axis=1)]
         if len(pts_W) == 0:
             return
-        idx = np.unique(self._voxel_indices(pts_W), axis=0)
+        idx = _unique_rows(self._voxel_indices(pts_W))
         for key in map(tuple, idx):
             self.hits[key] = self.hits.get(key, 0) + 1
         self._dirty = True
@@ -65,65 +111,72 @@ class VoxelMap:
         counted at most once per scan, even when many pixel rays cross it.
         Occupied returns take precedence over free-ray evidence when querying
         :meth:`observed_free_centers`.
+
+        Returns ``(free_idx, endpoint_idx)``: the (K, 3) voxel indices this
+        scan counted as free and as occupied (lets callers update derived
+        maps incrementally).
         """
+        none = (np.empty((0, 3), dtype=int), np.empty((0, 3), dtype=int))
         origin_W = np.asarray(origin_W, dtype=float)
         if origin_W.shape != (3,):
             raise ValueError("origin_W must have shape (3,)")
         endpoints_W = np.asarray(endpoints_W, dtype=float)
         if endpoints_W.size == 0:
-            return
+            return none
         if endpoints_W.ndim != 2 or endpoints_W.shape[1] != 3:
             raise ValueError("endpoints_W must have shape (N, 3)")
         endpoints_W = endpoints_W[np.isfinite(endpoints_W).all(axis=1)]
         if len(endpoints_W) == 0:
-            return
+            return none
 
-        endpoint_idx = np.unique(self._voxel_indices(endpoints_W), axis=0)
+        endpoint_idx = _unique_rows(self._voxel_indices(endpoints_W))
         origin_idx = self._voxel_indices(origin_W[None, :])[0]
         free_parts = []
         # Sample at half-voxel spacing. Chunking keeps temporary arrays small
         # for full-resolution depth images.
         max_step = self.s * 0.5
-        for start in range(0, len(endpoints_W), 256):
-            points = endpoints_W[start:start + 256]
+        for start in range(0, len(endpoints_W), RAY_CHUNK):
+            points = endpoints_W[start:start + RAY_CHUNK]
             delta = points - origin_W
             lengths = np.linalg.norm(delta, axis=1)
             counts = np.ceil(lengths / max_step).astype(int)
             valid = counts > 1
             if not np.any(valid):
                 continue
-            points, delta, lengths, counts = (
-                points[valid], delta[valid], lengths[valid], counts[valid]
-            )
-            n_steps = int(counts.max())
-            step_numbers = np.arange(1, n_steps + 1)
-            fractions = step_numbers[None, :] / counts[:, None]
-            within_ray = fractions < 1.0
-            samples = origin_W + fractions[:, :, None] * delta[:, None, :]
-            sample_idx = self._voxel_indices(samples[within_ray])
-            ray_origins = np.repeat(origin_idx[None, :], len(points), axis=0)
+            points, delta, counts = points[valid], delta[valid], counts[valid]
+            # Samples at fractions k / count, k = 1 .. count - 1, of each ray
+            # (the endpoint itself excluded). Ragged layout: each ray gets
+            # exactly its own samples, no padding to the longest ray.
+            per_ray = counts - 1
+            rows = np.repeat(np.arange(len(points)), per_ray)
+            k = (np.arange(len(rows))
+                 - np.repeat(np.cumsum(per_ray) - per_ray, per_ray) + 1)
+            fractions = k / counts[rows]
+            samples = origin_W + fractions[:, None] * delta[rows]
+            sample_idx = self._voxel_indices(samples)
             ray_ends = self._voxel_indices(points)
-            row_idx = np.broadcast_to(np.arange(len(points))[:, None], within_ray.shape)
-            rows = row_idx[within_ray]
-            keep = np.all(sample_idx != ray_origins[rows], axis=1)
-            keep &= np.all(sample_idx != ray_ends[rows], axis=1)
+            # A sample is in a different voxel if ANY of its indices differs
+            # (np.all here used to drop every sample sharing a row, column
+            # or layer with the camera/hit voxel, so axis-aligned rays
+            # carved nothing).
+            keep = np.any(sample_idx != origin_idx, axis=1)
+            keep &= np.any(sample_idx != ray_ends[rows], axis=1)
             if np.any(keep):
-                free_parts.append(sample_idx[keep])
+                free_parts.append(_unique_rows(sample_idx[keep]))
 
         # Deduplicate across pixels: one observation per voxel per scan.
+        free_idx = none[0]
         if free_parts:
-            free_idx = np.unique(np.concatenate(free_parts, axis=0), axis=0)
+            free_idx = _unique_rows(np.concatenate(free_parts, axis=0))
             # Never let an endpoint from this scan also be counted as free.
-            endpoint_set = {tuple(k) for k in endpoint_idx}
-            free_idx = np.asarray(
-                [k for k in free_idx if tuple(k) not in endpoint_set], dtype=int
-            ).reshape((-1, 3))
-            for key in map(tuple, free_idx):
+            free_idx = free_idx[~_rows_in(free_idx, endpoint_idx)]
+            for key in map(tuple, free_idx.tolist()):
                 self.free_hits[key] = self.free_hits.get(key, 0) + 1
 
-        for key in map(tuple, endpoint_idx):
+        for key in map(tuple, endpoint_idx.tolist()):
             self.hits[key] = self.hits.get(key, 0) + 1
         self._dirty = True
+        return free_idx, endpoint_idx
 
     def occupied_centers(self, min_hits: int = MIN_HITS):
         keys = [k for k, n in self.hits.items() if n >= min_hits]
@@ -179,8 +232,32 @@ def robot_geometry_poses(body_poses, geometries: Sequence[RobotCollisionGeometry
     ]
 
 
+_HULL_BOXES = {}  # id(shape) -> (shape, centre, half extents); keeps shape alive
+
+
+def _hull_box(shape):
+    """Axis-aligned box (centre, half extents) enclosing a Mesh/Convex shape.
+
+    Computed in the shape's own frame from the convex hull's vertices (Drake
+    applies the mesh scale). The box contains the mesh, so distances to it are
+    conservative: they never report a point outside the robot when it is
+    inside. The iiwa 14 links 6 and 7 use (convex) mesh collision geometry.
+    """
+    key = id(shape)
+    if key not in _HULL_BOXES:
+        hull = shape.GetConvexHull()
+        vertices = np.array([hull.vertex(i) for i in range(hull.num_vertices())])
+        lo, hi = vertices.min(axis=0), vertices.max(axis=0)
+        _HULL_BOXES[key] = (shape, (lo + hi) / 2, (hi - lo) / 2)
+    _, centre, half = _HULL_BOXES[key]
+    return centre, half
+
+
 def _shape_bounding_radius(shape) -> float:
     """Return the radius of a sphere enclosing a supported Drake primitive."""
+    if isinstance(shape, (Mesh, Convex)):
+        centre, half = _hull_box(shape)
+        return float(np.linalg.norm(centre) + np.linalg.norm(half))
     if isinstance(shape, Sphere):
         return float(shape.radius())
     if isinstance(shape, Box):
@@ -201,9 +278,17 @@ def _signed_distance_to_shape(points_G, shape) -> np.ndarray:
     """Signed point-to-shape distance in the shape frame for Drake primitives.
 
     Negative values are inside. Cylinder and capsule axes are local z, as in
-    Drake's geometry convention.
+    Drake's geometry convention. Mesh and Convex shapes use the box enclosing
+    their convex hull, so the result is never larger than the distance to the
+    mesh itself (self-masks and collision checks err on the safe side).
     """
     p = np.asarray(points_G, dtype=float)
+    if isinstance(shape, (Mesh, Convex)):
+        # Conservative: distance to the enclosing box of the convex hull.
+        centre, half = _hull_box(shape)
+        q = np.abs(p - centre) - half
+        return (np.linalg.norm(np.maximum(q, 0), axis=1)
+                + np.minimum(np.max(q, axis=1), 0))
     if isinstance(shape, Sphere):
         return np.linalg.norm(p, axis=1) - shape.radius()
     if isinstance(shape, Box):

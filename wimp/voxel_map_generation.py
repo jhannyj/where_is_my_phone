@@ -78,8 +78,9 @@ def build():
     camera_body = plant.GetBodyByName("camera_body", camera_instance)
 
     info = CameraInfo(width=IMG_W, height=IMG_H, fov_y=FOV_Y)
+    # Drake 1.58 needs the renderer name as the first argument.
     core = RenderCameraCore(
-        info, ClippingRange(0.1, MAX_RANGE + 1), RigidTransform())
+        "renderer", info, ClippingRange(0.1, MAX_RANGE + 1), RigidTransform())
     color_camera = ColorRenderCamera(core, show_window=True)
     depth_camera = DepthRenderCamera(core, DepthRange(0.1, MAX_RANGE))
     camera_sensor = builder.AddSystem(RgbdSensor(

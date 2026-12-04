@@ -4,6 +4,7 @@ import os
 import sys
 
 import numpy as np
+import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from wimp.planning import diff_drive as dd  # noqa: E402
@@ -46,6 +47,44 @@ def test_distance_symmetric_and_interpolate_endpoints():
         assert np.allclose(dd.interpolate(a, b, 0.0), a)
         e = dd.interpolate(a, b, 1.0)
         assert np.allclose(e[:2], b[:2]) and abs(dd.wrap_angle(e[2] - b[2])) < 1e-9
+
+
+# --- additional regression tests -------------------------------------------
+def test_cost_of_primitives_equals_distance():
+    rng = np.random.default_rng(2)
+    for _ in range(100):
+        a = np.array([*rng.uniform(-3, 3, 2), rng.uniform(-np.pi, np.pi)])
+        b = np.array([*rng.uniform(-3, 3, 2), rng.uniform(-np.pi, np.pi)])
+        wps = dd.expand_to_primitives([a, b])
+        assert 1 <= len(wps) <= 4
+        # Turning/driving costs add up to the RTR distance.
+        cost = sum(np.hypot(*(q[:2] - p[:2])) + dd.YAW_WEIGHT * abs(q[2] - p[2])
+                   for p, q in zip(wps[:-1], wps[1:]))
+        assert cost == pytest.approx(dd.distance(a, b))
+        assert dd.path_cost([a, b]) == pytest.approx(dd.distance(a, b))
+
+
+def test_interpolate_progress_is_linear_in_cost():
+    a = np.array([0.0, 0.0, 0.0])
+    b = np.array([2.0, 0.0, np.pi / 2])  # drive 2 m, then turn 90 deg
+    L, r1, r2 = dd.rtr(a, b)
+    assert L == pytest.approx(2.0) and r1 == pytest.approx(0.0) and r2 == pytest.approx(np.pi / 2)
+    total = dd.distance(a, b)
+    mid = dd.interpolate(a, b, 1.0 / total)  # 1 m of cost: still driving
+    np.testing.assert_allclose(mid, [1.0, 0.0, 0.0], atol=1e-12)
+    np.testing.assert_allclose(dd.interpolate(a, b, -1.0), a)
+    np.testing.assert_allclose(dd.interpolate(a, b, 2.0)[:2], b[:2])
+
+
+def test_turn_in_place_only():
+    a = np.array([1.0, 1.0, 0.0])
+    b = np.array([1.0, 1.0, 3.0])
+    L, r1, r2 = dd.rtr(a, b)
+    assert L == 0.0 and r1 == pytest.approx(3.0) and r2 == 0.0
+    assert dd.distance(a, b) == pytest.approx(dd.YAW_WEIGHT * 3.0)
+    wps = dd.expand_to_primitives([a, b])
+    assert len(wps) == 2 and np.allclose(wps[-1], b)
+    assert dd.distance(a, a) == 0.0
 
 
 if __name__ == "__main__":
