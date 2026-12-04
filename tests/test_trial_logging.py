@@ -10,6 +10,8 @@ The fetch pipelines' use of all this is tested in test_search_pipelines.py
 
 import importlib.util
 import json
+import signal
+import time
 import types
 
 import numpy as np
@@ -193,6 +195,58 @@ def test_finish_names_collision_and_not_lifted_failures(capsys):
     assert m2["failure_stage"] == "not_lifted" and "lift" in m2["failure_reason"]
 
 
+def test_guard_time_limit_stops_the_run_with_a_timeout_line_and_raw_log(capsys, tmp_path):
+    """A run that exceeds --time-limit-s stops itself with failure_stage
+    "timeout", still prints exactly one TRIAL_METRICS line and writes its raw
+    log; the alarm is disarmed and the old SIGALRM handler restored after."""
+    old = signal.getsignal(signal.SIGALRM)
+    rec = tl.TrialRecorder("visual", trial_log=str(tmp_path / "t.json"))
+    t0 = time.time()
+    with pytest.raises(SystemExit):
+        with rec.guard(time_limit_s=0.2):
+            while time.time() - t0 < 10.0:     # a stuck run
+                time.sleep(0.01)
+    assert time.time() - t0 < 5.0
+    (m,) = _metric_lines(capsys.readouterr().out)
+    assert m["failure_stage"] == "timeout" and "0.2 s" in m["failure_reason"]
+    assert m["success"] is False
+    assert json.loads((tmp_path / "t.json").read_text())["metrics"] == m
+    assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
+    assert signal.getsignal(signal.SIGALRM) == old
+
+
+def test_guard_time_limit_never_fires_after_the_metrics_line(capsys):
+    """Once TRIAL_METRICS is printed (e.g. a success, then the replay is
+    saved) the time limit no longer interrupts the run."""
+    rec = tl.TrialRecorder("visual")
+    with rec.guard(time_limit_s=0.1):
+        rec.set(success=True, time_to_grasp_s=1.0, viewpoints_visited=1, phone_detected=True)
+        rec.finish()
+        time.sleep(0.3)
+    (m,) = _metric_lines(capsys.readouterr().out)
+    assert m["success"] is True and m["failure_stage"] == ""
+
+
+def test_every_failure_stage_code_is_documented():
+    """Every fail(stage, ...) in the fetch pipelines uses a code listed in
+    FAILURE_STAGES (the README documents the same list)."""
+    import ast
+    import os
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    used = set()
+    for name in ("visual_fetch.py", "audio_visual_fetch.py", "fetch_trial.py"):
+        tree = ast.parse(open(os.path.join(root, "wimp", name)).read())
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Call) and getattr(node.func, "id", None) == "fail"
+                    and node.args and isinstance(node.args[0], ast.Constant)):
+                used.add(node.args[0].value)
+    assert used and used <= set(tl.FAILURE_STAGES), used - set(tl.FAILURE_STAGES)
+    readme = open(os.path.join(root, "README.md")).read()
+    for stage in tl.FAILURE_STAGES:
+        assert f"`{stage}`" in readme, stage
+
+
 def test_set_rejects_unknown_keys_and_converts_numpy():
     rec = tl.TrialRecorder("visual")
     with pytest.raises(KeyError):
@@ -239,6 +293,33 @@ def test_raw_log_schema_and_arrays(tmp_path, capsys):
         d = a["obs_dist"][a["obs_offsets"][j]:a["obs_offsets"][j + 1]].astype(float)
         covered[idx[p_range_2m(d) >= tl.COVERAGE_MIN_P]] = True
         assert covered.mean() == pytest.approx(r["coverage"])
+
+
+def test_arrays_reproduce_coverage_at_the_threshold_exactly(tmp_path, capsys):
+    """The .npz keeps each observed cell's distance exactly enough to
+    recompute the logged coverage, also for cells a fraction of a millimetre
+    on either side of the coverage distance (2 m here). (float16 storage
+    rounded 2.0004 m to 2.0 m and flipped such cells.)"""
+    path = tmp_path / "run.json"
+    rec = tl.TrialRecorder("visual", trial_log=str(path))
+    rec.begin_search(CELLS, [9.0, 0.0, 0.0], p_range_2m)
+    u = np.full(10, 0.1)
+    inf = np.inf
+    _look(rec, 1, [1.9996, 2.0004, 2.0001, 1.9999, 3.1, inf, inf, inf, inf, inf],
+          [1, 1, 1, 1, 1, 0, 0, 0, 0, 0], u, u)
+    _look(rec, 2, [inf, inf, inf, inf, inf, 2.0003, 1.9997, 2.00049, inf, inf],
+          [0, 0, 0, 0, 0, 1, 1, 1, 0, 0], u, u)
+    rec.finish()
+    raw = json.loads(path.read_text())
+    assert [r["coverage"] for r in raw["looks"]] == pytest.approx([0.2, 0.3])
+    a = np.load(tmp_path / "run.npz")
+    covered = np.zeros(10, bool)
+    for j, r in enumerate(raw["looks"]):
+        sl = slice(a["obs_offsets"][j], a["obs_offsets"][j + 1])
+        d = a["obs_dist"][sl].astype(float)
+        covered[a["obs_cells"][sl][p_range_2m(d) >= tl.COVERAGE_MIN_P]] = True
+        assert covered.mean() == pytest.approx(r["coverage"])
+    assert sorted(np.flatnonzero(covered)) == [0, 3, 6]
 
 
 def test_no_arrays_writes_json_only(tmp_path, capsys):
@@ -322,8 +403,9 @@ def test_contact_monitor_ignores_the_phone_resting_on_the_table():
     s = _simulate([[-3.5, 0.0, 0.0], [-3.5, 0.0, 0.0]], 0.5)
     assert s["collision_free"] is True and s["collision_pairs"] == 0
     assert s["ignored_contacts"] > 0                     # phone-table contact was seen
-    assert s["contact_samples"] >= 499                   # sampled every plant step
-    assert not any("phone" in p["pair"] for p in s["pairs"])
+    # Sampled at every plant step (1 ms) and at t = 0: no state is skipped.
+    assert s["contact_samples"] == 501
+    assert s["pairs"] == [] and s["first_collision_pair"] is None
 
 
 @drake
@@ -333,12 +415,52 @@ def test_contact_monitor_flags_the_robot_driving_into_the_coffee_table():
     phases = [("search", 0.0, 2.0), ("approach", 2.0, 4.0)]
     s = _simulate([[2.8, -3.0, np.pi / 2], [2.8, -0.3, np.pi / 2]], 3.0, phases=phases)
     assert s["collision_free"] is False and s["collision_pairs"] >= 1
-    pair = s["first_collision_pair"]
-    assert any(n in pair for n in ("mobile_base", "iiwa", "wsg", "zed")), pair
-    assert s["first_collision_phase"] in ("search", "approach")
-    assert 0.0 < s["first_collision_time_s"] <= 3.0
+    # The chassis (front edge at y = -0.3 + 0.4) reaches the table (y >= -0.6
+    # for x in 2.5..3.1) at about 2.2 s along the ramp, in the approach phase.
+    assert s["first_collision_pair"] == "coffee_table::base_link vs mobile_base::chassis_link"
+    assert s["first_collision_phase"] == "approach"
+    assert 2.0 < s["first_collision_time_s"] < 3.0
     first = s["pairs"][0]
     assert first["cls"] == "collision" and first["max_force_n"] > 0
+    assert s["collision_steps"] == first["steps"] > 100   # held until the end
+    assert s["contact_samples"] == 3001
+
+
+@drake
+def test_contact_monitor_catches_a_few_millisecond_graze():
+    """D-026 counts any contact, however brief: the base spins in place
+    next to the west wall (inner face x = -5) so one chassis corner (radius
+    0.5 m) sweeps 2 mm into it for a few milliseconds. 1 cm farther away
+    there is no contact at all."""
+    from pydrake.all import PiecewisePolynomial, Simulator
+
+    from wimp import sim
+    from wimp.planning.planning_scene import PlanningScene
+
+    q_arm = PlanningScene().arm_stow()
+
+    def spin(x_base):
+        # Yaw 110 -> 176 deg in 0.4 s; the corner at atan2(0.3, 0.4) points
+        # straight at -x when the yaw is 143.1 deg.
+        ts = [0.0, 0.3, 0.7, 1.0]
+        Q = np.array([[x_base] * 4, [0.0] * 4, np.deg2rad([110.0, 110.0, 176.0, 176.0])])
+        base = PiecewisePolynomial.FirstOrderHold(ts, Q)
+        diagram, _, _, logs = sim.build_sim(
+            None, base, sim.hold(q_arm, 1.0), sim.hold(sim.GRIPPER_OPEN, 1.0),
+            monitor_contacts=True, phases=[("search", 0.0, 1.0)])
+        simulator = Simulator(diagram)
+        simulator.Initialize()
+        simulator.AdvanceTo(1.0)
+        return logs["contacts"].summary()
+
+    s = spin(-5.0 + 0.5 - 0.002)
+    assert s["collision_free"] is False
+    assert s["first_collision_pair"] == "mobile_base::chassis_link vs room::base_link"
+    assert 1 <= s["collision_steps"] <= 30                 # a few ms
+    (p,) = s["pairs"]
+    assert p["last_t"] - p["first_t"] < 0.03 and p["max_depth_m"] < 0.003
+    s = spin(-5.0 + 0.5 + 0.010)
+    assert s["collision_free"] is True and s["pairs"] == []
 
 
 @drake

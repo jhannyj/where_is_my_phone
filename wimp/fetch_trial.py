@@ -63,6 +63,10 @@ def add_trial_args(ap) -> None:
     ap.add_argument("--camera-dir", default=None, metavar="DIR",
                     help="save every search-camera image as DIR/look_NN.png "
                          "(--show-camera also draws them in Meshcat)")
+    ap.add_argument("--time-limit-s", type=float, default=None, metavar="S",
+                    help="wall-clock limit: stop the run with failure_stage 'timeout' "
+                         "after S seconds, still printing TRIAL_METRICS and writing "
+                         "the raw log (run_trials sets it below its hard timeout)")
 
 
 def random_start_pose(seed: int, is_free, stream: int = START_POSE_STREAM,

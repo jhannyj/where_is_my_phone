@@ -33,6 +33,13 @@ Output folder (one per batch; default outputs/trials/<date-time>/):
 Meshcat (K-4): trial runs never open Meshcat (--no-meshcat), and the runner
 removes MESHCAT_PORT from every run's environment, so parallel workers can
 never bind the same fixed port.
+
+Timeouts: every run gets --time-limit-s a little below --timeout-s, so a run
+that is too slow stops itself and still prints TRIAL_METRICS (failure_stage
+"timeout") and writes its raw log; the hard --timeout-s kill is only the
+backstop (then the row's failure_stage is "timeout" without metrics).
+trial_metrics_lines in trials.csv counts the run's TRIAL_METRICS lines (1 for
+every run that got that far; the manifest counts the runs with exactly one).
 """
 
 import argparse
@@ -78,6 +85,9 @@ DEFAULT_KERNEL_SIZE = 5
 # the runner free of Drake imports; tested).
 DEFAULT_STEPS = 60
 EXPERIMENTS = ("smoke", "blur")
+# Each run stops itself (--time-limit-s) this long before the runner's hard
+# timeout, so it can still print TRIAL_METRICS and write its raw log.
+SOFT_TIMEOUT_MARGIN_S = 60.0
 METHOD_MODULES = {
     "visual": "wimp.visual_fetch",
     "audio_visual": "wimp.audio_visual_fetch",
@@ -93,7 +103,7 @@ RUNNER_COLUMNS = (
     "phone_x", "phone_y", "phone_yaw_deg", "random_start", "steps",
     "detected", "success", "time_to_grasp_s", "viewpoints_visited",
     "wall_time_s", "return_code", "timed_out", "failure_reason", "log_file",
-    "raw_log", "raw_log_ok",
+    "raw_log", "raw_log_ok", "trial_metrics_lines",
 )
 METRIC_COLUMNS = tuple(k for k in METRIC_KEYS if k not in RUNNER_COLUMNS)
 SEARCH_COLUMNS = tuple(f"search_{k}" for k in SEARCH_STATS_KEYS)
@@ -199,6 +209,12 @@ def _phone_pose_for_seed(seed: int) -> tuple[float, float, float]:
     )
 
 
+def soft_time_limit(timeout_s: float) -> float:
+    """The --time-limit-s a run gets: SOFT_TIMEOUT_MARGIN_S before the hard
+    timeout, but at least 80 % of it."""
+    return max(float(timeout_s) - SOFT_TIMEOUT_MARGIN_S, 0.8 * float(timeout_s))
+
+
 def run_environment(base_env=None) -> dict:
     """Environment of one trial subprocess (K-4): the parent's, without
     MESHCAT_PORT, so no run binds a fixed Meshcat port (trial runs do not
@@ -209,7 +225,7 @@ def run_environment(base_env=None) -> dict:
 
 
 def build_command(method, condition, seed, phone, steps, options: RunOptions,
-                  raw_log: Path) -> list[str]:
+                  raw_log: Path, time_limit_s: float | None = None) -> list[str]:
     command = [
         sys.executable, "-m", METHOD_MODULES[method],
         "--steps", str(steps),
@@ -239,6 +255,8 @@ def build_command(method, condition, seed, phone, steps, options: RunOptions,
         command.append("--no-arrays")
     if options.camera_dir is not None:
         command += ["--camera-dir", str(options.camera_dir)]
+    if time_limit_s is not None:
+        command += ["--time-limit-s", f"{time_limit_s:g}"]
     return command
 
 
@@ -255,7 +273,8 @@ def _run_one(
 ) -> dict:
     log_path = Path(log_path)
     raw_log = Path(options.raw_log) if options.raw_log is not None else log_path.with_suffix(".json")
-    command = build_command(method, condition, seed, phone, steps, options, raw_log)
+    command = build_command(method, condition, seed, phone, steps, options, raw_log,
+                            time_limit_s=soft_time_limit(timeout_s))
 
     started = time.monotonic()
     timed_out = False
@@ -277,7 +296,10 @@ def _run_one(
 
     wall_time_s = time.monotonic() - started
     log_text = log_path.read_text(encoding="utf-8", errors="replace")
+    metrics_lines = len(METRICS_PATTERN.findall(log_text))
     metrics = parse_trial_metrics(log_text)
+    # The run stopped itself at --time-limit-s (metrics still printed).
+    soft_timeout = metrics is not None and metrics.get("failure_stage") == "timeout"
     search = parse_search_stats(log_text) or {}
     motion = parse_base_motion(log_text)
     detected = (
@@ -327,11 +349,12 @@ def _run_one(
         "viewpoints_visited": metrics["viewpoints_visited"] if metrics is not None else None,
         "wall_time_s": wall_time_s,
         "return_code": return_code,
-        "timed_out": timed_out,
+        "timed_out": timed_out or soft_timeout,
         "failure_reason": failure_reason,
         "log_file": str(log_path),
         "raw_log": str(raw_log),
         "raw_log_ok": raw_log.exists(),
+        "trial_metrics_lines": metrics_lines,
     })
     fallback_phone = phone if phone is not None else (None, None, None)
     for key, fallback in zip(("phone_x", "phone_y", "phone_yaw_deg"), fallback_phone):
@@ -504,7 +527,7 @@ def _sha256(path: Path) -> str | None:
 def build_manifest(args, conditions, seeds, total_runs, layout_config) -> dict:
     status = _git("status", "--porcelain")
     return {
-        "created": datetime.now().isoformat(timespec="seconds"),
+        "created": datetime.now().astimezone().isoformat(timespec="seconds"),
         "git_commit": _git("rev-parse", "HEAD"),
         "git_branch": _git("rev-parse", "--abbrev-ref", "HEAD"),
         "git_dirty_files": None if status is None else [l[3:] for l in status.splitlines()],
@@ -748,11 +771,12 @@ def main() -> None:
     for p in problems:
         print(f"WARNING (pairing): {p}", flush=True)
     manifest.update(
-        finished=datetime.now().isoformat(timespec="seconds"),
+        finished=datetime.now().astimezone().isoformat(timespec="seconds"),
         wall_time_s=round(time.time() - started, 1),
         runs_completed=len(rows),
         rows_with_metrics=sum(r.get("phone_detected") is not None for r in rows),
         raw_logs_ok=sum(bool(r.get("raw_log_ok")) for r in rows),
+        runs_with_one_metrics_line=sum(r.get("trial_metrics_lines") == 1 for r in rows),
         pairing_ok=not problems,
         pairing_rows_with_identity=sum(all(r.get(field) not in (None, "")
                                            for field in PAIRING_FIELDS) for r in rows),

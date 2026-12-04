@@ -414,6 +414,35 @@ def test_run_one_passes_trial_flags_and_never_a_meshcat_port(tmp_path, monkeypat
     assert os.environ["MESHCAT_PORT"] == "7000"  # the runner's own environment is untouched
 
 
+def test_run_one_gives_every_run_a_soft_time_limit_below_the_hard_timeout(
+        tmp_path, monkeypatch):
+    """Each run gets --time-limit-s (60 s before --timeout-s, at least 80 %
+    of it), so a slow run stops itself and still prints TRIAL_METRICS and
+    writes its raw log; such a run counts as a timeout."""
+    assert rt.soft_time_limit(1200) == 1140 and rt.soft_time_limit(100) == 80
+    fake = FakeRun(_full_output(failure_stage="timeout", collision_free=None,
+                                failure_reason="wall-clock limit of 48 s reached"))
+    row, _ = _run(tmp_path, monkeypatch, fake)          # hard timeout 60 s
+    cmd = fake.calls[0]["command"]
+    assert cmd[cmd.index("--time-limit-s") + 1] == "48"
+    assert fake.calls[0]["timeout"] == 60.0
+    assert row["failure_stage"] == "timeout" and row["timed_out"] is True
+    assert "wall-clock limit" in row["failure_reason"] and row["success"] is False
+    assert row["coverage_before_detection"] == 0.42      # the metrics are kept
+    assert row["trial_metrics_lines"] == 1
+
+
+def test_run_one_counts_trial_metrics_lines(tmp_path, monkeypatch):
+    """Every run must print exactly one TRIAL_METRICS line; the row records
+    how many it printed (the manifest counts the runs with exactly one)."""
+    row, _ = _run(tmp_path, monkeypatch, FakeRun(_metrics_line()))
+    assert row["trial_metrics_lines"] == 1
+    row, _ = _run(tmp_path, monkeypatch, FakeRun(_metrics_line() + _metrics_line()), trial=2)
+    assert row["trial_metrics_lines"] == 2
+    row, _ = _run(tmp_path, monkeypatch, FakeRun("Traceback\n", returncode=1), trial=3)
+    assert row["trial_metrics_lines"] == 0
+
+
 def test_run_environment_drops_only_meshcat_port():
     env = rt.run_environment({"MESHCAT_PORT": "7000", "MESHCAT_HOST": "*", "PATH": "/bin"})
     assert env == {"MESHCAT_HOST": "*", "PATH": "/bin"}
@@ -518,6 +547,7 @@ def test_main_writes_batch_folder_with_manifest_raw_logs_and_failures(tmp_path, 
     assert {v["id"] for v in manifest["layouts"].values()} == {
         rt.random_layout(seed).id for seed in manifest["seeds"]}
     assert manifest["rows_with_metrics"] == manifest["raw_logs_ok"] == 8
+    assert "runs_with_one_metrics_line" in manifest
     assert manifest["pairing_ok"] is True
     assert manifest["pairing_rows_with_identity"] == 0  # canned rows omit some identity fields
     with (out_dir / "trials.csv").open() as f:

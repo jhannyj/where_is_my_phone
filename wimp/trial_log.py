@@ -30,7 +30,7 @@ detecting look (k = L + 1 if the phone was never detected).
 * A look j **covers** cell c if it observes c and the trial's calibrated
   detection probability at that camera-to-cell distance is at least
   ``COVERAGE_MIN_P`` = 0.5 (D-024 model of the trial's smoke level; i.e. the
-  distance is at most the model's 50 % distance: 2.28 / 1.88 / 1.36 / 1.23 m
+  distance is at most the model's 50 % distance: 2.27 / 1.88 / 1.36 / 1.23 m
   at smoke 0 / 0.3 / 0.6 / 0.9). Provisional.
 * ``coverage_before_detection`` (headline) = |union of cells covered by looks
   1..k-1| / N. ``coverage_at_detection`` includes look k.
@@ -47,7 +47,16 @@ detecting look (k = L + 1 if the phone was never detected).
   voxel map after looks 1..k-1 (``SearchVoxelMap.room_counts``). Voxels inside
   furniture or above the camera's view can never become known, so 1.0 is not
   reachable.
-* Per look (raw log): the same quantities after that look, as a curve.
+* Per look (raw log): the same quantities after that look, as a curve. The
+  ``.npz`` stores each look's observed cells with their float32 distances, so
+  the curve (and any other threshold) can be recomputed exactly from it.
+
+Exit paths: ``TrialRecorder.guard`` prints the line on success, on every
+``fail(stage, ...)``, on any exception, and when the run's wall-clock limit
+(``--time-limit-s``, set by run_trials just below its hard timeout) expires
+(``failure_stage`` "timeout"). Only a hard kill (SIGKILL) or a crash of the
+interpreter itself can end a run without the line; run_trials then records
+the run with its own stage (``timeout`` / ``crash`` / ``no_metrics``).
 """
 
 from __future__ import annotations
@@ -56,6 +65,8 @@ import contextlib
 import json
 import math
 import os
+import signal
+import threading
 import time
 import traceback
 from dataclasses import dataclass, field
@@ -157,8 +168,10 @@ FAILURE_STAGES = (
     "grasp_candidates",      # no collision-free grasp
     "arm_plan",              # arm path planning failed
     "parking",               # no reachable parking pose (choose_base)
+    "phone_placement",       # no reachable phone pose for the seed's layout (D-027)
     "not_lifted",            # simulated, phone not lifted 10 cm or not in hand
     "collision",             # lifted and in hand, but the robot touched the environment
+    "timeout",               # the run's wall-clock limit (--time-limit-s) expired
     "exception",             # the script raised (traceback in the log)
 )
 
@@ -279,6 +292,7 @@ class TrialRecorder:
     capped: list = field(default_factory=list)
     audio: dict = field(default_factory=dict)       # step -> audio record (method B)
     printed: bool = False
+    _finishing: bool = False
 
     def __post_init__(self):
         self.t0 = time.time()
@@ -387,7 +401,9 @@ class TrialRecorder:
             idx = np.flatnonzero(np.asarray(observed, bool) & np.isfinite(rng_m))
             self._arrays["belief_before"].append(np.asarray(belief_before, np.float32))
             self._arrays["obs_cells"].append(idx.astype(np.int32))
-            self._arrays["obs_dist"].append(np.asarray(rng_m, float)[idx].astype(np.float16))
+            # float32, not float16: float16 rounds ~2 m to 2 mm steps, enough to
+            # flip cells at the coverage threshold when recomputed from the file.
+            self._arrays["obs_dist"].append(np.asarray(rng_m, float)[idx].astype(np.float32))
             self._arrays["poses"].append(np.asarray(pose, float))
 
     def end_search(self, search, belief):
@@ -444,24 +460,56 @@ class TrialRecorder:
         self.set(success=False)
 
     @contextlib.contextmanager
-    def guard(self):
+    def guard(self, time_limit_s: float | None = None):
         """Print TRIAL_METRICS (and write the raw log) however the run ends;
-        exceptions are re-raised unchanged."""
+        exceptions are re-raised unchanged.
+
+        ``time_limit_s``: wall-clock limit of the run. When it expires (and
+        the metrics are not printed yet) the run stops with
+        ``TrialFailure("timeout", ...)`` at the next Python bytecode, so the
+        line and the raw log are still written (a long call inside Drake
+        finishes first). Uses SIGALRM, so only in the main thread on POSIX;
+        elsewhere the limit is ignored and the caller's hard timeout applies."""
+        restore = self._arm_time_limit(time_limit_s)
         try:
             yield self
         except BaseException as exc:            # noqa: BLE001 - re-raised below
+            restore()                           # no alarm while the line is written
             if not self.printed:
                 self._fail_from(exc)
                 self.finish()
             raise
         else:
+            restore()
             if not self.printed:
                 self.finish()
+        finally:
+            restore()
+
+    def _arm_time_limit(self, time_limit_s):
+        if (time_limit_s is None or not hasattr(signal, "SIGALRM")
+                or threading.current_thread() is not threading.main_thread()):
+            return lambda: None
+        limit = float(time_limit_s)
+
+        def on_alarm(signum, frame):
+            if not (self.printed or self._finishing):
+                raise TrialFailure("timeout", f"wall-clock limit of {limit:g} s reached "
+                                              "(--time-limit-s)")
+
+        previous = signal.signal(signal.SIGALRM, on_alarm)
+        signal.setitimer(signal.ITIMER_REAL, max(limit, 1e-3))
+
+        def restore():
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+        return restore
 
     def finish(self):
         """Print the TRIAL_METRICS line once and write the raw log."""
         if self.printed:
             return
+        self._finishing = True
         self.set(wall_time_s=time.time() - self.t0)
         if not self.metrics.get("failure_stage") and not self.metrics.get("success"):
             if self.metrics.get("success_lift_only") and self.metrics.get("collision_free") is False:
@@ -507,7 +555,7 @@ class TrialRecorder:
                               else np.zeros(0, np.float32)),
                 obs_offsets=offsets,
                 obs_cells=(np.concatenate(a["obs_cells"]) if n else np.zeros(0, np.int32)),
-                obs_dist=(np.concatenate(a["obs_dist"]) if n else np.zeros(0, np.float16)),
+                obs_dist=(np.concatenate(a["obs_dist"]) if n else np.zeros(0, np.float32)),
                 look_poses=(np.stack(a["poses"]) if n else np.zeros((0, 3))),
                 phone_xyz=(self.phone_xyz if self.phone_xyz is not None
                            else np.full(3, np.nan)),

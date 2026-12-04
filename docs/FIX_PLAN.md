@@ -34,6 +34,17 @@ files to see it, and wait for their confirmation.
 | 5 | Metrics + runner | D-025 explored metrics (cells headline, belief-weighted, per-view curve, voxel known-fraction); D-026 collision fields + strict success, keep lift-only success; K-4 Meshcat port clash in `run_trials`; randomize robot start pose per seed (all seeds currently share one search path); D-032 (60-look cap with detection look/time logged, turn before looking) | done (reviewed 2026-12-04) |
 | 6 | Scenes | D-027 randomized layouts with adjustable furniture count and aisle width, current room as reference, and reachable phone placement; updated scene-specific tests and verified the slow end-to-end suite; shared reference detection calibration | done (reviewed 2026-12-04) |
 
+## Verification of agents 5 and 6 (2026-12-04)
+
+Jhanny had another model implement agents 5 and 6 (commits 0969aa5 and
+6ce9fa5) and asked for independent verification agents that fix or replace
+anything wrong. Run one at a time (they edit the same files):
+
+| Verifier | Checks | Status |
+|---|---|---|
+| V5 | 0969aa5 against D-025, D-026, D-032, K-4 | done |
+| V6 | 6ce9fa5 against D-027 and agent 6's scope | **running** |
+
 ## If a session ended mid-agent
 
 A subagent stops when its session does. Its partial edits stay uncommitted

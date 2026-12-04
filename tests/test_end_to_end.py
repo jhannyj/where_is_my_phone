@@ -55,13 +55,15 @@ CASES = {
 }
 
 
-def _run_fetch(module, seed, phone, extra, html):
+def _run_fetch(module, seed, phone, extra, html, trial_log=None):
     env = dict(os.environ)
     # Let Meshcat pick a free port: a fixed MESHCAT_PORT (set in Docker)
     # would collide with any other Meshcat running in the same container.
     env.pop("MESHCAT_PORT", None)
     cmd = [sys.executable, "-m", module, "--seed", str(seed),
            "--phone", *(str(v) for v in phone), "--html", str(html), *extra]
+    if trial_log is not None:
+        cmd += ["--trial-log", str(trial_log)]
     t0 = time.monotonic()
     proc = subprocess.run(cmd, cwd=REPO_ROOT, env=env, capture_output=True, text=True,
                           timeout=TIMEOUT_S)
@@ -73,7 +75,8 @@ def _run_fetch(module, seed, phone, extra, html):
 def test_fetch_succeeds(case, tmp_path):
     module, seed, phone, extra = CASES[case]
     html = tmp_path / f"{case}.html"
-    proc, wall = _run_fetch(module, seed, phone, extra, html)
+    raw_log = tmp_path / f"{case}.json"
+    proc, wall = _run_fetch(module, seed, phone, extra, html, trial_log=raw_log)
     out = proc.stdout + proc.stderr
     tail = "\n".join(out.splitlines()[-40:])
     assert proc.returncode == 0, f"{case} exited {proc.returncode} after {wall:.0f} s:\n{tail}"
@@ -90,6 +93,25 @@ def test_fetch_succeeds(case, tmp_path):
     for m in motion:
         assert m["ok"] is True, f"{case} {m}"
         assert m["max_w"] <= W_MAX * 1.01 and m["max_v"] <= V_MAX * 1.01, m
+    # D-026: a normal grasp-and-lift is not a collision: the fingers touch the
+    # phone (allowed in the grasp / lift phases), nothing else of the robot
+    # touches anything, and every plant step (1 ms) of the run was checked.
+    assert metrics["collision_free"] is True and metrics["success_lift_only"] is True, tail
+    assert metrics["first_collision_pair"] is None and metrics["collision_steps"] == 0
+    assert metrics["gripper_phone_contact"] is True and metrics["failure_stage"] == ""
+    assert abs(metrics["contact_samples"] - (round(metrics["t_total_s"] / 0.001) + 1)) <= 1
+    assert "CONTACTS (D-026): collision-free True" in proc.stdout
+    # The raw trial log (wimp/trial_log.py) agrees with the metrics line:
+    # one record per look, the last one detecting, at the logged time (D-032.1).
+    raw = json.loads(raw_log.read_text())
+    assert raw["metrics"] == metrics
+    assert not [p for p in raw["contacts"] if p["cls"] == "collision"]
+    assert any(p["cls"] == "grasp" for p in raw["contacts"])
+    looks = raw["looks"]
+    assert len(looks) == metrics["viewpoints_visited"] == metrics["detection_look"]
+    assert looks[-1]["detected"] and not any(r["detected"] for r in looks[:-1])
+    assert metrics["detection_time_s"] == pytest.approx(looks[-1]["t_sim_s"], abs=1e-3)
+    assert 0.0 <= metrics["coverage_before_detection"] <= metrics["coverage_at_detection"] <= 1.0
     print(f"{case}: {wall:.0f} s wall, metrics {metrics}")
 
 

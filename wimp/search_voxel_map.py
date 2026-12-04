@@ -96,6 +96,8 @@ MARCH_STEP_FRACTION = 0.5
 MAP_BOUNDS = ((-5.3, 5.3), (-5.3, 5.3), (-0.3, 2.7))
 # The room interior (walls at |x|, |y| = 5, wall height 2.5 m): the volume of
 # the D-025 voxel known-fraction metric (SearchVoxelMap.room_counts).
+# Provisional, needs team confirmation (D-025): alternatives are only the
+# space below 1.2 m, or a reachable-space denominator.
 ROOM_INTERIOR = ((-5.0, 5.0), (-5.0, 5.0), (0.0, 2.5))
 _MAX_SAMPLES_PER_CHUNK = 1_000_000
 

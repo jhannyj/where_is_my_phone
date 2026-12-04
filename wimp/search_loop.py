@@ -27,7 +27,9 @@ place to the chosen view's heading (shortest way, yaw kept continuous, at
 most W_MAX, the whole sweep collision-checked with the arm stowed). If that
 turn is in collision both ways, or the planner cannot turn in place (the car
 planner, --car), it looks from where it stopped, as before; both cases are
-counted (``turns_blocked``) and logged.
+counted (``turns_blocked``) and logged. Looking from where it stopped is
+provisional, needs team confirmation (D-032.2; alternatives: ban the view,
+or move to a nearby free pose first).
 
 Search budget (D-032.1): the step limit defaults to 60 looks for both
 methods, and the look number and simulated time of the detection are logged

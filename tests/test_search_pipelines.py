@@ -589,3 +589,55 @@ def test_turn_before_look_when_a_move_stops_short(module_name, monkeypatch, caps
     (line,) = [l for l in out.splitlines() if l.startswith("BASE_MOTION ")]
     report = json.loads(line[len("BASE_MOTION "):])
     assert report["ok"] is True       # within W_MAX / V_MAX, no jumps
+
+
+def test_look_times_lie_on_the_executed_base_timeline(monkeypatch, capsys, small_nbv):
+    """D-032.1: each look's simulated time (look_times, the observer's t_sim,
+    detection_time_s) is the time on the executed base reference (the search
+    trajectories joined with sim.concat_base, as Phase 3 simulates them) at
+    which the robot stands at the pose it looked from. Moves that stop short
+    and D-032.2 turns included; a capped step adds no time."""
+    from wimp import sim
+
+    class PoseDetector(FakeDetector):
+        def look(self, q_base, q_arm):
+            self.poses = getattr(self, "poses", []) + [np.asarray(q_base, float).copy()]
+            return super().look(q_base, q_arm)
+
+    class Observer:
+        def __init__(self):
+            self.t = []
+
+        def on_look(self, **kw):
+            self.t.append(kw["t_sim"])
+
+    class FailingShortMover(ShortMover):
+        def __call__(self, ps, planner, q_base, goal_pose, rng, step_dist=1.8):
+            if len(FakeMover.calls) in FakeMover.fail_calls:
+                FakeMover.calls.append((np.asarray(goal_pose, float).copy(), False))
+                return None
+            return super().__call__(ps, planner, q_base, goal_pose, rng, step_dist)
+
+    cells, viewpoints, P = small_nbv
+    FakeMover.calls.clear()
+    FakeMover.fail_calls = frozenset({2, 3})        # step 2 is capped (2 failed plans)
+    monkeypatch.setattr(search_loop, "step_toward", FailingShortMover())
+    FakeDetector.script = (0, 20, 0, 0, 90)          # detection at the 5th look
+    detector = PoseDetector()
+    obs = Observer()
+    res = search_loop.run_search(
+        ps=FakePlanningScene(), planner=None, cells=cells, viewpoints=viewpoints, P=P,
+        detector=detector, counts=nbv.count_model(), bans=nbv.ViewBans(viewpoints),
+        search_map=SearchVoxelMap(), q_base=np.array([-3.5, 0.0, 0.3 + 2 * np.pi]),
+        belief=np.full(len(cells), 1.0 / len(cells)), steps=8,
+        rng=np.random.default_rng(0), max_plan_retries=2, observer=obs)
+    assert res.found and res.capped_steps == 1 and res.looks == 5
+    assert res.turns_before_look >= 1
+    base = sim.concat_base(res.base_trajs)
+    assert res.search_time_s == pytest.approx(base.end_time() - base.start_time())
+    assert obs.t == res.look_times and len(res.look_times) == 5
+    assert res.detection_look == 5 and res.detection_time_s == res.look_times[-1]
+    assert res.look_times == sorted(res.look_times) and res.look_times[0] > 0
+    for t, q in zip(res.look_times, detector.poses):
+        np.testing.assert_allclose(base.value(t).ravel(), q, atol=1e-9)
+    capsys.readouterr()

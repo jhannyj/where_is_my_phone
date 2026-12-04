@@ -149,10 +149,12 @@ turns in place to the view's heading before looking (D-032.2; logged as
 where it stopped).
 
 Every run ends with one `TRIAL_METRICS {json}` line, **also when it
-fails** (search without detection, a planning failure, an exception):
-`failure_stage` (a short code: `not_detected`, `handoff`, `approach`,
-`inspection`, `wrist_camera`, `grasp_candidates`, `arm_plan`, `parking`,
-`not_lifted`, `collision`, `exception`) and `failure_reason` say why.
+fails** (search without detection, a planning failure, an exception, or
+the wall-clock limit `--time-limit-s`): `failure_stage` (a short code:
+`layout_generation`, `phone_placement`, `not_detected`, `handoff`,
+`approach`, `inspection`, `wrist_camera`, `grasp_candidates`, `arm_plan`,
+`parking`, `not_lifted`, `collision`, `timeout`, `exception`) and
+`failure_reason` say why. Only a hard kill can end a run without the line.
 `success` (D-026) = phone lifted ≥ 10 cm, within 3 cm of the pads at the end,
 **and** no robot–environment contact anywhere in the simulated run
 (`collision_free`; the first colliding body pair, phase and time are logged
@@ -281,11 +283,17 @@ batch keeps what it has):
   `phone_support`, `start_x/y/yaw_deg`, `threshold_px`), then
   `search_*` (the `SEARCH_STATS` line) and `motion_search_*` /
   `motion_all_*` (the `BASE_MOTION` lines). `failure_stage` also takes the
-  runner's own values `timeout`, `crash`, `no_metrics`.
+  runner's own values `timeout` (hard kill, no metrics), `crash`,
+  `no_metrics`; `trial_metrics_lines` is the number of `TRIAL_METRICS`
+  lines the run printed (always 1 unless it was killed or crashed; the
+  manifest's `runs_with_one_metrics_line` counts them).
 - `summary.csv`: per method and condition: detection, success,
-  lift-only success and collision-free rates, mean / median time-to-grasp
-  over successes, mean looks, detection look and time, coverage metrics,
-  voxel known-fraction, failed plans, timeouts and crashes.
+  lift-only success and collision-free rates (collision-free over the runs
+  that were simulated, i.e. reached the grasp; a run that never detects is
+  not simulated), mean / median time-to-grasp over successes, mean looks
+  (all runs), detection look and time (detecting runs), coverage metrics
+  (looks before detection, or all looks if none detected), voxel
+  known-fraction, failed plans, timeouts and crashes.
 - `failures.csv`: per method and condition, the count of each outcome
   (`success` or a `failure_stage`).
 - `logs/<run_id>.log`: the full output of each run.
@@ -298,9 +306,10 @@ batch keeps what it has):
   search stats, base-motion reports, the executed timeline and phases,
   every simulated contact pair, Phase-2 estimates, and the metrics. The
   `.npz` holds the belief before every look and the cells each look
-  observed (with distances), so a different coverage definition can be
-  computed later without re-running (`--no-arrays` skips it; 0.04–0.25 MB
-  per run in the pilot, which had at most 22 looks).
+  observed (with float32 distances), so the logged coverage, or a different
+  coverage definition, can be computed later without re-running
+  (`--no-arrays` skips it; 0.04–0.96 MB per run in the 24-run random-room
+  pilot, up to 60 looks).
 - With `--filmstrips` (off by default): `camera/<run_id>/look_NN.png` and
   `filmstrips/<run_id>.png`, one labelled tile per look.
 
@@ -312,9 +321,12 @@ with `--camera-dir` / `--show-camera` / `--filmstrips`:
 
 Use `--dry-run` to list the planned conditions without running them. The
 trial count, methods, search-step limit, and per-run timeout are
-configurable. A timeout is recorded as a non-successful trial
-(`failure_stage` `timeout`), so inspect its log before interpreting
-condition success rates.
+configurable. Each run gets `--time-limit-s` 60 s below `--timeout-s`
+(default 1200 s), so a slow run stops itself and still writes its
+`TRIAL_METRICS` line and raw log; the hard timeout is only the backstop.
+A timeout is recorded as a non-successful trial (`failure_stage`
+`timeout`), so inspect its log before interpreting condition success
+rates.
 
 **Side experiment: Gaussian-blur proxies (E-9).** Before D-029, smoke was
 approximated by blurring the colour image, the depth image, or both. That

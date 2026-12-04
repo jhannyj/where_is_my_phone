@@ -129,6 +129,10 @@ def classify_contact(kind_a: str, kind_b: str, phase: str) -> str:
     phone outside GRASP_CONTACT_PHASES), "grasp" (gripper vs phone during
     grasp / lift: allowed), "self" (robot vs robot: logged, not a D-026
     collision) or "ignored" (no robot body: e.g. phone on its support).
+
+    Provisional, needs team confirmation (D-026): self-contacts do not fail a
+    trial, and any contact counts, with no force or duration threshold
+    (alternative: ignore contacts below ~1 N or shorter than ~10 ms).
     """
     robot = ("robot", "gripper")
     a_robot, b_robot = kind_a in robot, kind_b in robot
@@ -157,9 +161,11 @@ def phase_at(phases, t: float) -> str:
 class ContactMonitor(LeafSystem):
     """Samples the plant's contact results every ``period`` (the plant step,
     so a contact that lasts one step is still seen) and accumulates, per body
-    pair, its D-026 class, first / last time, number of steps, deepest
-    penetration and largest contact force. Point and hydroelastic contacts
-    are both read."""
+    pair, its D-026 class, first / last time, number of steps in contact,
+    deepest penetration and largest contact force (the pair's total over its
+    contact points at one step). Point and hydroelastic contacts are both
+    read. A pair with several contact points at one step (e.g. box on box)
+    counts once for that step."""
 
     def __init__(self, plant, scene_graph, period: float, phases=None):
         LeafSystem.__init__(self)
@@ -210,12 +216,21 @@ class ContactMonitor(LeafSystem):
         self.samples += 1
         phase = phase_at(self.phases, t)
         collided = selfc = False
+        # Group this step's contact points by body pair (a pair can touch at
+        # several points at once): one step per pair, its total force.
+        now = {}
         for a, b, depth, force in self._contacts(results):
             cls = classify_contact(self._kind[a], self._kind[b], phase)
             if cls == "ignored":
                 self.ignored += 1
                 continue
             names = tuple(sorted((self._name[a], self._name[b])))
+            cur = now.setdefault(names, dict(cls=cls, depth=0.0, force=0.0))
+            if np.isfinite(depth):
+                cur["depth"] = max(cur["depth"], depth)
+            cur["force"] += force
+        for names, cur in now.items():
+            cls = cur["cls"]
             rec = self.pairs.get(names)
             if rec is None:
                 rec = self.pairs[names] = dict(
@@ -228,9 +243,8 @@ class ContactMonitor(LeafSystem):
             if cls == "collision" and rec["cls"] != "collision":
                 # e.g. gripper-phone first in grasp, later outside it
                 rec["cls"], rec["phase"] = "collision", phase
-            if np.isfinite(depth):
-                rec["max_depth_m"] = max(rec["max_depth_m"], depth)
-            rec["max_force_n"] = max(rec["max_force_n"], force)
+            rec["max_depth_m"] = max(rec["max_depth_m"], cur["depth"])
+            rec["max_force_n"] = max(rec["max_force_n"], cur["force"])
             if cls == "collision":
                 collided = True
                 if self.first_collision is None:

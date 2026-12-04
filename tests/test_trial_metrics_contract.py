@@ -48,6 +48,36 @@ def test_fetch_script_prints_required_metric_keys(module):
         assert REQUIRED_KEYS <= keys, f"{module} missing {REQUIRED_KEYS - keys}"
 
 
+def test_trial_recorder_line_carries_the_contract_on_success_and_failure(capsys):
+    """The line both fetch scripts print comes from wimp.trial_log's
+    TrialRecorder (the dict literal above only feeds it): it holds the four
+    contract keys, typed as run_trials expects, plus every METRIC_KEYS key,
+    on a success and on a failure."""
+    from wimp import trial_log as tl
+
+    assert tl.REQUIRED_METRIC_KEYS == ("success", "time_to_grasp_s", "viewpoints_visited",
+                                       "phone_detected")
+    assert set(tl.REQUIRED_METRIC_KEYS) == REQUIRED_KEYS
+    assert tl.METRIC_KEYS[:4] == tl.REQUIRED_METRIC_KEYS
+    assert len(set(tl.METRIC_KEYS)) == len(tl.METRIC_KEYS)
+    ok = tl.TrialRecorder("visual")
+    ok.set(success=True, time_to_grasp_s=40.0, viewpoints_visited=3, phone_detected=True)
+    ok.finish()
+    failed = tl.TrialRecorder("audio_visual")
+    try:
+        with failed.guard():
+            tl.fail("parking", "no parking pose")
+    except SystemExit:
+        pass
+    lines = [l for l in capsys.readouterr().out.splitlines() if l.startswith("TRIAL_METRICS ")]
+    assert len(lines) == 2
+    good, bad = (parse_trial_metrics(l) for l in lines)
+    assert set(good) == set(bad) == set(tl.METRIC_KEYS)
+    assert good["success"] is True and isinstance(good["viewpoints_visited"], int)
+    assert bad["success"] is False and bad["phone_detected"] is False
+    assert bad["failure_stage"] == "parking"
+
+
 def test_parser_accepts_superset_of_required_keys():
     line = {k: 1 for k in REQUIRED_KEYS} | {"fraction_explored": 0.3, "collision_free": True}
     parsed = parse_trial_metrics("TRIAL_METRICS " + json.dumps(line))

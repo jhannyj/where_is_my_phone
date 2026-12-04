@@ -65,8 +65,10 @@ for the E-9 blur proxies), with seeded rooms and reachable phone placements
 (D-027), the D-032 protocol (60-look budget, turn to the view's heading
 before a look, paired random starts) and full logging:
 D-025 explored metrics, D-026 collision-checked success, one row per run
-plus a raw per-look log (see "Running a batch" below). A 24-run pilot
-exists; no full results yet. D-019 to D-022 were recorded after the fact
+plus a raw per-look log (see "Running a batch" below). Two 24-run pilots
+exist (reference room; random rooms, verified independently: D-032
+"Verification (V5)"); no full results yet. Several metric and protocol
+choices are still provisional (D-025, D-026, D-032). D-019 to D-022 were recorded after the fact
 and need their authors to confirm.
 
 ## Team and ownership (from the proposal)

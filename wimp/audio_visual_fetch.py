@@ -206,7 +206,7 @@ def main():
     # TRIAL_METRICS is printed however the run ends (wimp/trial_log.py).
     rec = TrialRecorder("audio_visual", trial_log=args.trial_log,
                         save_arrays=not args.no_arrays)
-    with rec.guard():
+    with rec.guard(time_limit_s=args.time_limit_s):
         _run(args, smoke, rec, layout_config)
 
 
